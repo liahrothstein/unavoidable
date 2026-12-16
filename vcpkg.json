@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "unavoidable",
+  "version": "0.1.0",
+  "dependencies": [
+    "sdl3",
+    "glm",
+    "cgltf",
+    "stb",
+    "nlohmann-json",
+    "miniaudio"
+  ],
+  "builtin-baseline": "5b1214314ee2323db781006a0851372a0f1ef024",
+  "overrides": [
+    { "name": "sdl3", "version": "3.2.14" }
+  ]
+}

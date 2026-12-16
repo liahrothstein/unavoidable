@@ -1,0 +1,70 @@
+#pragma once
+// Этап 0: минимальный загрузчик функций OpenGL 3.3 core профиля.
+// Системных dev-заголовков GL в целевой песочнице нет (только Mesa runtime),
+// поэтому типы PFNGL* берём из vendored glcorearb.h (Mesa 25.0.7, путь задаётся
+// через UNAV_GL_INCLUDE_DIR), а указатели получаем через SDL_GL_GetProcAddress —
+// это штатный путь SDL3. khrplatform.h включается glcorearb.h автоматически.
+
+#include <SDL3/SDL.h>
+
+#include <GL/glcorearb.h>  // PFNGL* typedefs (vendored, Mesa 25.0.7)
+
+#include <cstdint>
+
+namespace unav::gl {
+
+// Загруженные указатели на используемые функции GL 3.3 core (этап 0).
+extern PFNGLCLEARPROC Clear;
+extern PFNGLCLEARCOLORPROC ClearColor;
+extern PFNGLGENBUFFERSPROC GenBuffers;
+extern PFNGLDELETEBUFFERSPROC DeleteBuffers;
+extern PFNGLBINDBUFFERPROC BindBuffer;
+extern PFNGLBUFFERDATAPROC BufferData;
+extern PFNGLGENVERTEXARRAYSPROC GenVertexArrays;
+extern PFNGLBINDVERTEXARRAYPROC BindVertexArray;
+extern PFNGLVERTEXATTRIBPOINTERPROC VertexAttribPointer;
+extern PFNGLENABLEVERTEXATTRIBARRAYPROC EnableVertexAttribArray;
+extern PFNGLUSEPROGRAMPROC UseProgram;
+extern PFNGLGETSHADERIVPROC GetShaderiv;
+extern PFNGLGETSHADERINFOLOGPROC GetShaderInfoLog;
+extern PFNGLGETPROGRAMIVPROC GetProgramiv;
+extern PFNGLGETPROGRAMINFOLOGPROC GetProgramInfoLog;
+extern PFNGLCREATESHADERPROC CreateShader;
+extern PFNGLSHADERSOURCEPROC ShaderSource;
+extern PFNGLCOMPILESHADERPROC CompileShader;
+extern PFNGLCREATEPROGRAMPROC CreateProgram;
+extern PFNGLATTACHSHADERPROC AttachShader;
+extern PFNGLLINKPROGRAMPROC LinkProgram;
+extern PFNGLDELETESHADERPROC DeleteShader;
+extern PFNGLDELETEPROGRAMPROC DeleteProgram;
+extern PFNGLENABLEPROC Enable;
+extern PFNGLDISABLEPROC Disable;
+extern PFNGLVIEWPORTPROC Viewport;
+extern PFNGLDRAWARRAYSPROC DrawArrays;
+extern PFNGLDRAWELEMENTSPROC DrawElements;
+extern PFNGLDELETEVERTEXARRAYSPROC DeleteVertexArrays;
+extern PFNGLGETERRORPROC GetError;
+extern PFNGLGETSTRINGPROC GetString;
+extern PFNGLREADPIXELSPROC ReadPixels;
+extern PFNGLPIXELSTOREIPROC PixelStorei;
+
+// Этап 1: uniform'ы, текстуры, depth-тест, матрицы в шейдер.
+extern PFNGLGETUNIFORMLOCATIONPROC GetUniformLocation;
+extern PFNGLUNIFORMMATRIX4FVPROC UniformMatrix4fv;
+extern PFNGLUNIFORM3FPROC Uniform3f;
+extern PFNGLUNIFORM1FPROC Uniform1f;
+extern PFNGLUNIFORM1IPROC Uniform1i;
+extern PFNGLGENTEXTURESPROC GenTextures;
+extern PFNGLBINDTEXTUREPROC BindTexture;
+extern PFNGLACTIVETEXTUREPROC ActiveTexture;
+extern PFNGLTEXIMAGE2DPROC TexImage2D;
+extern PFNGLTEXPARAMETERIPROC TexParameteri;
+extern PFNGLDELETETEXTURESPROC DeleteTextures;
+extern PFNGLDEPTHFUNCPROC DepthFunc;
+extern PFNGLDEPTHMASKPROC DepthMask;
+extern PFNGLBLENDFUNCPROC BlendFunc;
+
+// Загружает все функции. Возвращает false и печатает ошибку, если чего-то нет.
+bool load_all();
+
+}  // namespace unav::gl

@@ -1,6 +1,28 @@
-# Godot 4 cache
-.godot/
+# Build
+build/
+build-*/
+out/
+cmake-build-*/
+.compile_commands.json
 
-# System
-Thumbs.db
-desktop.ini
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+
+# CMake caches from dependencies
+third_party/*/build/
+*.bin.dir/
+
+# vcpkg (manifest mode local installs)
+vcpkg_installed/
+
+# Assets: реальные модели/текстуры Godot-эры передаются архивом, не через git
+# (~134 МБ, 75 моделей). Манифест, фикстуры и документация — в git.
+assets/models/*.glb
+assets/textures/*.png
+# Временный прогон аудитора из glb_audit_test
+tests/fixtures/audit_run/

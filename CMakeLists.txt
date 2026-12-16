@@ -1,0 +1,155 @@
+cmake_minimum_required(VERSION 3.22)
+
+project(unavoidable
+    VERSION 0.1.0
+    DESCRIPTION "Dark-fantasy survival action-RPG (Box3D + SDL3 + OpenGL 3.3)"
+    LANGUAGES C CXX
+)
+
+# ── Global settings ─────────────────────────────────────────────────────────
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
+endif()
+
+# Warnings: strict for our C++ code only. Vendored C libs (SDL3, Box3D) build
+# with their own flags — we must not inject generator expressions globally
+# (a bare $<...> leaks into cc command lines for C sources).
+# GCC/Clang и MSVC понимают разные флаги — собираем по компилятору.
+if(MSVC)
+    set(UNAV_CXX_WARNINGS
+        /W4
+        /permissive-
+        /utf-8     # исходники в UTF-8 (русские комментарии): без флага cl
+                   # считает их CP1251 и сыпет предупреждениями C4819
+        /wd4100   # unreferenced formal parameter (как -Wno-unused-parameter)
+    )
+else()
+    set(UNAV_CXX_WARNINGS
+        -Wall
+        -Wextra
+        -Wshadow
+        -Wno-unused-parameter
+    )
+endif()
+
+# ── Dependencies (vendored, offline-friendly) ──────────────────────────────
+# GL/KHR headers (Mesa 25.0.7 subset) — system has no GL dev package.
+# Must go into CMAKE_C_FLAGS *before* add_subdirectory(SDL): SDL's configure
+# probes for GL/glx.h + khrplatform.h to enable SDL_VIDEO_OPENGL_GLX; without
+# these flags the X11 driver builds but OpenGL/GLX support is silently off.
+# Windows: -I в сыром CMAKE_C_FLAGS нужен только Linux-зондам SDL
+# configure-времени (GL/glx.h для GLX); на Windows этих зондов нет, а нашим
+# целям путь к GL/KHR-заголовкам даёт target_include_directories ниже
+# (CMake сам конвертирует его в /I для cl.exe). GL-заголовки на Windows
+# ставит Windows SDK, opengl32.lib не нужен: функции грузим через
+# SDL_GL_GetProcAddress.
+set(UNAV_GL_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/include" CACHE PATH "GL/KHR headers")
+if(NOT MSVC)
+    string(APPEND CMAKE_C_FLAGS " -I${UNAV_GL_INCLUDE_DIR}")
+endif()
+
+# Box3D v0.1.0 (erincatto/box3d, MIT). Its unit tests are off: the upstream
+# CMakeLists only gates samples/tests behind PROJECT_IS_TOP_LEVEL, but we set
+# the options explicitly anyway so a cache reuse can never flip them on.
+set(BOX3D_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+set(BOX3D_SAMPLES OFF CACHE BOOL "" FORCE)
+set(BOX3D_BENCHMARKS OFF CACHE BOOL "" FORCE)
+set(BOX3D_VALIDATE OFF CACHE BOOL "" FORCE)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/third_party/box3d ${CMAKE_BINARY_DIR}/box3d-build)
+
+# SDL3 release-3.2.14 (zlib). Headless server: no wayland-scanner / pkg-config
+# dev packages here, so restrict to what this sandbox actually has (X11 +
+# ALSA + dbus) and build static to keep the runtime self-contained.
+# Windows: выключаем то же самое + Direct3D-рендер (не нужен: у нас OpenGL).
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+set(SDL_WERROR OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
+foreach(_sdl_opt
+        SDL_WAYLAND SDL_KMSDRM SDL_VULKAN SDL_OPENGLES
+        SDL_PULSEAUDIO SDL_JACK SDL_SNDIO SDL_PIPEWIRE
+        SDL_HIDAPI SDL_LIBUDEV SDL_CAMERA SDL_SENSOR
+        SDL_RENDER_D3D SDL_RENDER_METAL)
+    set(${_sdl_opt} OFF CACHE BOOL "" FORCE)
+endforeach()
+# SDL_LIBUDEV существует только на Linux; на Windows force-OFF безвреден,
+# а вот UNIX-специфичные зонды ниже затачивались под эту песочницу.
+if(WIN32)
+    # X11-зонды песочницы не нужны; аудио на Windows — WASAPI (по умолчанию).
+    set(SDL_X11 OFF CACHE BOOL "" FORCE)
+endif()
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/third_party/SDL ${CMAKE_BINARY_DIR}/sdl-build)
+
+# ── Game library (everything except main) ─────────────────────────────────
+# NOTE: no find_package(OpenGL) — this sandbox has no GLVND dev package.
+# All GL 3.3 functions are loaded through SDL_GL_GetProcAddress (gl_loader);
+# SDL3 itself dlopen()s libGL at runtime, so there is no link-time GL dep.
+
+add_library(unavoidable_core STATIC
+    src/app.cpp
+    src/camera.cpp
+    src/input.cpp
+    src/physics_world.cpp
+    src/scene_render.cpp
+    src/gl_loader.cpp
+)
+add_library(unavoidable::core ALIAS unavoidable_core)
+
+target_include_directories(unavoidable_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${UNAV_GL_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/glm
+)
+# dl: dlopen/dlsym для GL-функций на Linux. Windows это не нужно (opengl32
+# грузится автоматически, а функции мы получаем через wglGetProcAddress,
+# который внутри SDL_GL_GetProcAddress).
+if(NOT WIN32)
+    target_link_libraries(unavoidable_core PUBLIC dl)
+endif()
+target_link_libraries(unavoidable_core PUBLIC
+    box3d::box3d
+    SDL3::SDL3-static
+)
+target_compile_options(unavoidable_core PRIVATE ${UNAV_CXX_WARNINGS})
+
+# main и тесты тоже UTF-8 (русские комментарии): /utf-8 на MSVC обязателен,
+# иначе C4819 на каждой строке с кириллицей. Полный /W4 тестам не нужен —
+# их предупреждения не обязаны быть нулевыми.
+add_executable(unavoidable src/main.cpp)
+target_link_libraries(unavoidable PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(unavoidable PRIVATE /utf-8)
+endif()
+
+# ── Stage-0 smoke test: Box3D cube falls and sleeps, no window needed ──────
+add_executable(physics_smoke tests/physics_smoke.cpp)
+target_link_libraries(physics_smoke PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(physics_smoke PRIVATE /utf-8)
+endif()
+enable_testing()
+add_test(NAME physics_smoke COMMAND physics_smoke)
+
+# ── Asset pipeline test: GLB auditor behavior on fixtures ─────────────────
+# Ассеты Godot-эры (75 моделей, ~134 МБ) приедут в assets/models/ отдельной
+# передачей; тест закрепляет поведение аудитора ДО их приезда (валидный GLB
+# -> OK, битый bufferView -> FAIL).
+add_executable(glb_audit_test tests/glb_audit_test.cpp)
+target_link_libraries(glb_audit_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(glb_audit_test PRIVATE /utf-8)
+endif()
+add_test(NAME glb_audit_test COMMAND glb_audit_test
+         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools/audit_glb.py)
+
+# ── CI-friendly convenience: ctest summary ────────────────────────────────
+set(CTEST_OUTPUT_ON_FAILURE ON CACHE BOOL "" FORCE)
