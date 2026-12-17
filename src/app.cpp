@@ -1,8 +1,9 @@
-// Этап 0→1: реализация App. Этап 1 заменил отладочный треугольник на
-// сценический рендер: куб «герой» симулируется Box3D, позиция тела читается
-// b3Body_GetPosition → модельная матрица glm → рендер. Камера следует за
-// героем, зум — колесом. Специфика среды: песочница без дисплея, прогон под
-// Xvfb; если окно не создаётся, печатаем понятную ошибку (не молчим).
+// Этап 0→2.2: реализация App. Этап 2.2 — мувмент в духе Diablo: WASD
+// camera-relative (W — «вверх экрана» относительно взгляда камеры), спринт
+// Shift, присед LCtrl для стелса, прыжков нет; по краю пола — невидимые
+// стены (упасть с края нельзя). Камера следует за героем, зум — колесом.
+// Специфика среды: песочница без дисплея, прогон под Xvfb; если окно не
+// создаётся, печатаем понятную ошибку (не молчим).
 
 #include "app.h"
 
@@ -21,12 +22,18 @@ namespace unav {
 
 namespace {
 
-// Динамический куб-«герой»: полуразмер 0.5 м (1×1×1), спавн над землёй.
-constexpr float kHeroHalf = 0.5f;
-constexpr float kHeroSpawnY = 4.0f;
+// Спавн игрока: над полом (пол в y=0), падение с высоты — «оживает» сразу.
+constexpr float kPlayerSpawnY = 4.0f;
 // Статический пол физики: тонкая плита 120×120 м (полуразмеры!), y=-0.5.
 constexpr float kFloorHalfXZ = 60.0f;
 constexpr float kFloorHalfY = 0.5f;
+// Невидимые стены (Diablo-правило): 4 статик-бокса по периметру пола.
+// Высота 4 м — капсула в прыжке... прыжков нет, но projectile/магия этапа 3+
+// не должны перелетать стену; толщина 1 м — устойчивость рейкастов/контактов.
+// Не регистрируются в рендере → «невидимые», игрок упирается в край пола
+// и не может упасть с обрыва.
+constexpr float kWallHeight = 4.0f;
+constexpr float kWallHalfThickness = 0.5f;
 
 }  // namespace
 
@@ -51,7 +58,7 @@ bool App::init() {
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
     window_ = SDL_CreateWindow(
-        "unavoidable — stage 1", kWindowWidth, kWindowHeight,
+        "unavoidable", kWindowWidth, kWindowHeight,
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
     if (window_ == nullptr) {
         std::fprintf(stderr, "unavoidable: SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -82,11 +89,26 @@ bool App::init() {
         return false;
     }
 
-    // Физика: пол + герой. Рендер и физика разделены (план, раздел 4.2):
-    // Box3D ничего не знает о графике, рендер — о хуллах.
+    // Физика: пол + невидимый периметр + игрок. Рендер и физика разделены
+    // (план, раздел 4.2): Box3D ничего не знает о графике, рендер — о хуллах.
     physics_.create_static_box(0.0f, -kFloorHalfY, 0.0f,
                                kFloorHalfXZ, kFloorHalfY, kFloorHalfXZ);
-    hero_ = physics_.create_dynamic_cube(0.0f, kHeroSpawnY, 0.0f, kHeroHalf);
+    // Стены: центры на краю пола, низ совпадает с низом плиты (y=0 стык).
+    // Длина стены = сторона пола + 2 толщины — углы перекрываются без щелей.
+    const float wall_cy = -kFloorHalfY + kWallHeight / 2.0f;
+    const float wall_half_len = kFloorHalfXZ + kWallHalfThickness;
+    physics_.create_static_box(0.0f, wall_cy, -(kFloorHalfXZ + kWallHalfThickness),
+                               wall_half_len, kWallHeight / 2.0f, kWallHalfThickness);
+    physics_.create_static_box(0.0f, wall_cy, +(kFloorHalfXZ + kWallHalfThickness),
+                               wall_half_len, kWallHeight / 2.0f, kWallHalfThickness);
+    physics_.create_static_box(-(kFloorHalfXZ + kWallHalfThickness), wall_cy, 0.0f,
+                               kWallHalfThickness, kWallHeight / 2.0f, wall_half_len);
+    physics_.create_static_box(+(kFloorHalfXZ + kWallHalfThickness), wall_cy, 0.0f,
+                               kWallHalfThickness, kWallHeight / 2.0f, wall_half_len);
+    if (!player_.init(physics_, glm::vec3(0.0f, kPlayerSpawnY, 0.0f))) {
+        std::fprintf(stderr, "unavoidable: player body creation failed\n");
+        return false;
+    }
 
     return true;
 }
@@ -125,45 +147,30 @@ void App::poll_events() {
     }
 }
 
-void App::update(const InputState& in) {
+void App::update(const InputState& in, float dt) {
     // Зум камеры: щелчки колеса, накопленные с прошлого update.
     if (in.wheel != 0) {
         scene_.camera().zoom(in.wheel);
     }
 
-    // Герой: WASD двигает куб в плоскости XZ (мир изометрии). Скорость как
-    // ходьба по GDD ~4.5 м/с; стамины ещё нет (этап 4). Управление —
-    // direct velocity, до character mover'а Box3D.
-    const float speed = 4.5f;
-    glm::vec3 move(0.0f);
-    if (in.held[static_cast<std::size_t>(Action::MoveForward)]) move.z -= 1.0f;
-    if (in.held[static_cast<std::size_t>(Action::MoveBack)])    move.z += 1.0f;
-    if (in.held[static_cast<std::size_t>(Action::MoveLeft)])    move.x -= 1.0f;
-    if (in.held[static_cast<std::size_t>(Action::MoveRight)])   move.x += 1.0f;
-    if (glm::length(move) > 0.0f) {
-        move = glm::normalize(move) * speed;
-    }
+    // Игрок: ввод → скорость (direct velocity). Базис камеры передаём
+    // явно — WASD интерпретируется относительно взгляда (этап 2.2).
+    player_.fixed_update(in, physics_,
+                         scene_.camera().forward_xz(),
+                         scene_.camera().right_xz(), dt);
 
-    b3Vec3 vel = b3Body_GetLinearVelocity(hero_);
-    vel.x = move.x;
-    vel.z = move.z;
-    // Y не трогаем: гравитация и прыжки — этап 4.
-    b3Body_SetLinearVelocity(hero_, vel);
-
-    physics_.step(static_cast<float>(kFixedDt), kSubSteps);
-    sim_time_ += kFixedDt;
+    physics_.step(dt, kSubSteps);
     input_.end_frame();
 }
 
 void App::render(double alpha) {
-    // Позиция героя из физики → модельная матрица. Box3D хранит позицию в
-    // b3Pos (double); кватернион вращения для MVP-куба пока игнорируем —
-    // куб симметричный, а после character mover'а вращать станет некому.
-    const b3Pos pos = physics_.position(hero_);
-    glm::mat4 model = glm::translate(glm::mat4(1.0f),
-                                     glm::vec3(static_cast<float>(pos.x),
-                                               static_cast<float>(pos.y),
-                                               static_cast<float>(pos.z)));
+    // Позиция игрока из физики → модельная матрица (масштаб — габариты
+    // капсулы, а не единичный куб: силуэт 0.7×1.7×0.7 м). Вращения нет —
+    // motion-локи держат капсулу вертикально.
+    const glm::vec3 pos = player_.render_position();
+    const glm::vec3 half = player_.render_half_extents();
+    glm::mat4 model = glm::translate(glm::mat4(1.0f), pos);
+    model = glm::scale(model, half * 2.0f);
 
     // Камера следует за героем (сглаживание — в update_follow).
     scene_.camera().update_follow(static_cast<float>(kFixedDt) * static_cast<float>(alpha),
@@ -193,7 +200,7 @@ void App::loop() {
 
         int steps = 0;
         while (accumulator >= kFixedDt && steps < 5) {
-            update(input_.state());
+            update(input_.state(), static_cast<float>(kFixedDt));
             accumulator -= kFixedDt;
             ++steps;
         }
@@ -204,8 +211,11 @@ void App::loop() {
         stats_.fps = stats_.fps == 0.0 ? inst_fps : 0.95 * stats_.fps + 0.05 * inst_fps;
         if (stats_.frame % 60 == 0) {
             char title[96];
-            std::snprintf(title, sizeof(title), "unavoidable — stage 1 | %.1f fps | zoom %.2f",
-                          stats_.fps, scene_.camera().zoom_level());
+            std::snprintf(title, sizeof(title),
+                          "unavoidable — stage 2.2 | %.1f fps | zoom %.2f%s%s",
+                          stats_.fps, scene_.camera().zoom_level(),
+                          player_.crouching() ? " | crouch" : "",
+                          player_.grounded() ? " | ground" : "");
             SDL_SetWindowTitle(window_, title);
         }
 
@@ -227,7 +237,7 @@ int App::run(int argc, char** argv) {
         shutdown();
         return 1;
     }
-    std::printf("unavoidable: stage 1 running (fixed dt=%.4f, substeps=%d)\n",
+    std::printf("unavoidable: stage 2.2 running (fixed dt=%.4f, substeps=%d)\n",
                 kFixedDt, kSubSteps);
 
     if (screenshot_mode_) {
@@ -235,7 +245,7 @@ int App::run(int argc, char** argv) {
         // туман и изометрия выходят на устоявшийся кадр; снимаем бэкбуфер.
         for (int i = 0; i < 60; ++i) {
             poll_events();
-            update(input_.state());
+            update(input_.state(), static_cast<float>(kFixedDt));
             render(0.0);
         }
         if (!save_screenshot(screenshot_path_.c_str())) {

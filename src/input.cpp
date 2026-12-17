@@ -16,6 +16,7 @@ Input::Input() {
     bind(SDLK_S, Action::MoveBack);
     bind(SDLK_D, Action::MoveRight);
     bind(SDLK_LSHIFT, Action::Sprint);
+    bind(SDLK_LCTRL, Action::Crouch);
     bind(SDLK_E, Action::Interact);
     bind(SDLK_I, Action::Inventory);
     bind(SDLK_M, Action::Map);

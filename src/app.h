@@ -1,8 +1,9 @@
 #pragma once
-// Этап 0→1: окно SDL3 + контекст OpenGL 3.3 core + игровой цикл с фиксированным
+// Этап 0→2.2: окно SDL3 + контекст OpenGL 3.3 core + игровой цикл с фиксированным
 // шагом (Fix Your Timestep) + владение физическим миром Box3D.
-// Этап 1 добавил: сценический рендер (изометрическая камера, lit-шейдер,
-// туман) и связку «физика → модельная матрица → рендер» на живом кубе.
+// Этап 1 добавил сценический рендер (изометрическая камера, lit-шейдер,
+// туман); этап 2.2 — управляемого персонажа (капсула, camera-relative
+// WASD/спринт/присед, без прыжков, невидимые стены по краю мира).
 
 #include <SDL3/SDL.h>
 
@@ -13,6 +14,7 @@
 
 #include "input.h"
 #include "physics_world.h"
+#include "player.h"
 #include "scene_render.h"
 
 namespace unav {
@@ -44,7 +46,7 @@ private:
     bool init();
     void shutdown();
     void poll_events();
-    void update(const InputState& input);       // фиксированный шаг, 60 Гц
+    void update(const InputState& input, float dt);   // фиксированный шаг, 60 Гц
     void render(double alpha);                  // каждый кадр
     void loop();
     bool save_screenshot(const char* path);     // SDL_Surface → BMP
@@ -58,11 +60,8 @@ private:
     Input input_;
     PhysicsWorld physics_;
     SceneRender scene_;
+    Player player_;
     FrameStats stats_;
-
-    // Контрольная сценка этапа 1: динамический куб (герой) + статический пол.
-    b3BodyId hero_ = {};
-    double sim_time_ = 0.0;   // время симуляции для интерполяции рендера
 };
 
 }  // namespace unav

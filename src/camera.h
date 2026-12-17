@@ -42,6 +42,12 @@ public:
     const glm::vec3& target() const { return target_; }
     float zoom_level() const { return zoom_; }
 
+    // Базис камеры в плоскости XZ (unit-векторы, y=0) — для camera-relative
+    // движения: W двигает «вверх экрана» (в сторону взгляда), D — «вправо
+    // экрана». Этап 2.2: WASD больше не привязан к мировым осям.
+    glm::vec3 forward_xz() const;
+    glm::vec3 right_xz() const;
+
 private:
     float aspect_ = 16.0f / 9.0f;
     float zoom_ = 1.0f;           // множитель охвата

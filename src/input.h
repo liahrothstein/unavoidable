@@ -16,6 +16,7 @@ enum class Action : std::uint8_t {
     MoveLeft,
     MoveRight,
     Sprint,       // Shift — бег
+    Crouch,       // LCtrl — присед для стелса (GDD 2.2: прыжков нет)
     Interact,     // E — взаимодействие
     Inventory,    // I — инвентарь
     Map,          // M — карта

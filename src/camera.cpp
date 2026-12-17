@@ -75,4 +75,21 @@ void Camera::rebuild() {
     proj_ = glm::ortho(-half_w, half_w, -half_h, half_h, kNearPlane, kFarPlane);
 }
 
+glm::vec3 Camera::forward_xz() const {
+    // Куда «смотрит» камера, спроецированное на землю (W = вверх экрана).
+    // Направление взгляда — target − eye; после проецирования на XZ
+    // нормализуем (при элевации 30° горизонтальная доля ~0.866, не ноль).
+    glm::vec3 f = target_ - eye_;
+    f.y = 0.0f;
+    return glm::normalize(f);
+}
+
+glm::vec3 Camera::right_xz() const {
+    // «Право экрана» — X-ось камеры в базисе lookAt: s = cross(f, up)
+    // (right-handed, +Y вверх). cross(up, f) давал бы «влево» — знак
+    // проверен руками: для азимута 45° right = (0.71, 0, −0.71).
+    const glm::vec3 f = forward_xz();
+    return glm::normalize(glm::cross(f, glm::vec3(0.0f, 1.0f, 0.0f)));
+}
+
 }  // namespace unav

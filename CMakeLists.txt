@@ -57,10 +57,22 @@ endif()
 # Box3D v0.1.0 (erincatto/box3d, MIT). Its unit tests are off: the upstream
 # CMakeLists only gates samples/tests behind PROJECT_IS_TOP_LEVEL, but we set
 # the options explicitly anyway so a cache reuse can never flip them on.
+# CRT: box3d жёстко ставит себе статический рантайм (MultiThreadedDebug/MTd,
+# third_party/box3d/CMakeLists.txt:28). CMake по умолчанию собирает наши
+# цели с /MD — в exe линкуются ДВЕ разные CRT, линкер ругается LNK4098
+# (LIBCMT vs MSVCRT) и поведение CRT в процессе становится UB-ным
+# (разные кучи/errno). Решение — выбрать /MT для всего проекта ДО
+# add_subdirectory: переменная CMAKE_MSVC_RUNTIME_LIBRARY инициализирует
+# кэш-переменную в подкаталогах (box3d свой выбор задаёт set(), не CACHE
+# FORCE, поэтому наследует). На Linux/gcc это no-op — переменную видит
+# только генератор MSVC (policy CMP0091, CMake ≥ 3.15).
 set(BOX3D_UNIT_TESTS OFF CACHE BOOL "" FORCE)
 set(BOX3D_SAMPLES OFF CACHE BOOL "" FORCE)
 set(BOX3D_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(BOX3D_VALIDATE OFF CACHE BOOL "" FORCE)
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/third_party/box3d ${CMAKE_BINARY_DIR}/box3d-build)
 
 # SDL3 release-3.2.14 (zlib). Headless server: no wayland-scanner / pkg-config
@@ -99,6 +111,7 @@ add_library(unavoidable_core STATIC
     src/camera.cpp
     src/input.cpp
     src/physics_world.cpp
+    src/player.cpp
     src/scene_render.cpp
     src/gl_loader.cpp
 )
@@ -138,6 +151,14 @@ if(MSVC)
 endif()
 enable_testing()
 add_test(NAME physics_smoke COMMAND physics_smoke)
+
+# ── Stage-2 movement test: WASD/sprint/jump drive the player capsule ──────
+add_executable(player_move_test tests/player_move_test.cpp)
+target_link_libraries(player_move_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(player_move_test PRIVATE /utf-8)
+endif()
+add_test(NAME player_move_test COMMAND player_move_test)
 
 # ── Asset pipeline test: GLB auditor behavior on fixtures ─────────────────
 # Ассеты Godot-эры (75 моделей, ~134 МБ) приедут в assets/models/ отдельной
