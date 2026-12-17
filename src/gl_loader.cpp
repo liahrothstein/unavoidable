@@ -61,6 +61,10 @@ PFNGLDEPTHFUNCPROC DepthFunc = nullptr;
 PFNGLDEPTHMASKPROC DepthMask = nullptr;
 PFNGLBLENDFUNCPROC BlendFunc = nullptr;
 
+// Этап 2: мипмапы GLB-текстур (изометрия видит модели под углом —
+// min-filter без мипов мерцает на дистанции).
+PFNGLGENERATEMIPMAPPROC GenerateMipmap = nullptr;
+
 namespace {
 
 template <typename T>
@@ -127,6 +131,8 @@ bool load_all() {
     load(DepthFunc, "glDepthFunc", ok);
     load(DepthMask, "glDepthMask", ok);
     load(BlendFunc, "glBlendFunc", ok);
+    // Этап 2: мипмапы GLB-текстур.
+    load(GenerateMipmap, "glGenerateMipmap", ok);
     return ok;
 }
 

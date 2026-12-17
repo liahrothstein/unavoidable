@@ -5,6 +5,20 @@
 // через UNAV_GL_INCLUDE_DIR), а указатели получаем через SDL_GL_GetProcAddress —
 // это штатный путь SDL3. khrplatform.h включается glcorearb.h автоматически.
 
+// Windows: glcorearb.h включает <windows.h> БЕЗ защиты NOMINMAX (в отличие от
+// SDL-заголовков, которые ставят её сами). Макросы min/max из windows.h
+// разворачиваются даже после «glm::»/«std::» и ломают glm::min(vec3, vec3):
+// MSVC даёт C2589 «недопустимая лексема справа от "::"» + C2676 «бинарный <».
+// Guard обязан стоять ДО первого включения windows.h в TU. Этап 2.0.1.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+
 #include <SDL3/SDL.h>
 
 #include <GL/glcorearb.h>  // PFNGL* typedefs (vendored, Mesa 25.0.7)
@@ -63,6 +77,9 @@ extern PFNGLDELETETEXTURESPROC DeleteTextures;
 extern PFNGLDEPTHFUNCPROC DepthFunc;
 extern PFNGLDEPTHMASKPROC DepthMask;
 extern PFNGLBLENDFUNCPROC BlendFunc;
+
+// Этап 2: мипмапы GLB-текстур.
+extern PFNGLGENERATEMIPMAPPROC GenerateMipmap;
 
 // Загружает все функции. Возвращает false и печатает ошибку, если чего-то нет.
 bool load_all();

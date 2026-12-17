@@ -37,6 +37,22 @@ constexpr float kWallHalfThickness = 0.5f;
 
 }  // namespace
 
+// assets/ от корня репозитория. Запускаемся из build/<preset>/unavoidable —
+// корень на два уровня выше бинарника. Фолбэк: текущий каталог (запуск из
+// корня, ./build/... не в PATH-манере) — исчерпаны оба, пропов не будет,
+// сцена честно останется «куб на сетке» (сообщение напечатает MeshPool).
+std::filesystem::path App::find_assets_root(const char* argv0) {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::absolute(fs::path(argv0)).parent_path();
+    while (dir.has_parent_path() && dir != dir.root_directory()) {
+        if (fs::exists(dir / "assets" / "manifest.json")) {
+            return dir / "assets";
+        }
+        dir = dir.parent_path();
+    }
+    return fs::current_path() / "assets";
+}
+
 App::App() = default;
 
 App::~App() {
@@ -84,7 +100,7 @@ bool App::init() {
 
     int w = kWindowWidth, h = kWindowHeight;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
-    if (!scene_.init(static_cast<float>(w) / static_cast<float>(h))) {
+    if (!scene_.init(static_cast<float>(w) / static_cast<float>(h), assets_root_)) {
         std::fprintf(stderr, "unavoidable: scene renderer init failed\n");
         return false;
     }
@@ -232,6 +248,7 @@ int App::run(int argc, char** argv) {
             screenshot_path_ = argv[i] + 13;
         }
     }
+    assets_root_ = find_assets_root(argc > 0 ? argv[0] : "");
 
     if (!init()) {
         shutdown();

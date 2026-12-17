@@ -8,6 +8,7 @@
 #include <SDL3/SDL.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 
 #include <glm/glm.hpp>
@@ -50,12 +51,16 @@ private:
     void render(double alpha);                  // каждый кадр
     void loop();
     bool save_screenshot(const char* path);     // SDL_Surface → BMP
+    // assets/ от корня репозитория: сине́м из build/<preset>/, поднимаемся
+    // до каталога с CMakeLists.txt (два уровня в наших пресетах).
+    static std::filesystem::path find_assets_root(const char* argv0);
 
     SDL_Window* window_ = nullptr;
     SDL_GLContext gl_ = nullptr;
     bool quit_ = false;
     bool screenshot_mode_ = false;   // --screenshot: один кадр и выход
     std::string screenshot_path_;
+    std::filesystem::path assets_root_;   // запоминаем для init() сцены
 
     Input input_;
     PhysicsWorld physics_;

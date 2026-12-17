@@ -104,18 +104,16 @@ def build_glb(broken: bool) -> bytes:
         None,  # placeholder, заменяется ниже — json не любит None
     ]
     doc["accessors"] = [
-        # 0 не используется; атрибуты ссылаются на 1..4.
-        {"componentType": 5126, "count": 3, "type": "VEC3",
-         "min": [0.0, 0.0, 0.0], "max": [1.0, 0.87, 0.0], "bufferView": None},
-        {"componentType": 5126, "count": 3, "type": "VEC3", "bufferView": 1},
+        # 0 не используется (placeholder без данных); min/max обязаны висеть
+        # на POSITION-аксессоре (glTF 2.0 §5.25: min/max REQUIRED для
+        # POSITION) — это accessor 1, не сюда.
+        {"componentType": 5126, "count": 3, "type": "VEC3"},
+        {"componentType": 5126, "count": 3, "type": "VEC3", "bufferView": 1,
+         "min": [0.0, 0.0, 0.0], "max": [1.0, 0.87, 0.0]},
         {"componentType": 5126, "count": 3, "type": "VEC3", "bufferView": 2},
         {"componentType": 5126, "count": 3, "type": "VEC2", "bufferView": 3},
         {"componentType": 5123, "count": 3, "type": "SCALAR", "bufferView": 4},
     ]
-    # Убрать bufferView:None у первого (он не используется — просто невалиден?).
-    # glTF требует accessor либо с bufferView, либо с min/max без данных не бывает.
-    # Проще: первый accessor сделать нормальным, ни на что не указывающим.
-    doc["accessors"][0].pop("bufferView", None)
 
     js = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     js_aligned = js + b" " * ((4 - len(js) % 4) % 4)  # пробелы — валидный JSON-pad

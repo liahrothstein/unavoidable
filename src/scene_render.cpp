@@ -210,7 +210,7 @@ unsigned SceneRender::make_grid_texture() {
     return tex;
 }
 
-bool SceneRender::init(float aspect) {
+bool SceneRender::init(float aspect, const std::filesystem::path& assets_root) {
     unsigned vs = compile_shader(GL_VERTEX_SHADER, kVertSrc);
     if (vs == 0) return false;
     unsigned fs = compile_shader(GL_FRAGMENT_SHADER, kFragSrc);
@@ -300,7 +300,10 @@ bool SceneRender::init(float aspect) {
 
     grid_tex_ = make_grid_texture();
 
-    // Depth-тест обязателен: куб и земля, три гранди-куба сцены.
+    // Этап 2: реальные GLB-пропы на сетке. Ассетов нет — остаёмся на кубе.
+    load_demo_props(assets_root);
+
+    // Depth-тест обязателен: куб и земля, три грани-куба сцены.
     gl::Enable(GL_DEPTH_TEST);
     gl::DepthFunc(GL_LESS);
 
@@ -311,6 +314,7 @@ bool SceneRender::init(float aspect) {
 }
 
 void SceneRender::shutdown() {
+    mesh_pool_.shutdown();
     if (grid_tex_ != 0) {
         gl::DeleteTextures(1, &grid_tex_);
         grid_tex_ = 0;
@@ -341,6 +345,86 @@ void SceneRender::resize(std::size_t width, std::size_t height) {
     }
     gl::Viewport(0, 0, static_cast<int>(width), static_cast<int>(height));
     camera_.set_aspect(static_cast<float>(width) / static_cast<float>(height));
+}
+
+// ── Этап 2: демо-пропы из GLB ──────────────────────────────────────────────
+
+// Расстановка контрольной точки этапа 2: 5 пропов вокруг спавна игрока,
+// в радиусе видимости камеры (полуширина 12 м), не на дороге игрока.
+// Кит зданий (7 GLB) ещё не передан — дома из модулей останутся на этап 3,
+// здесь проверяем лоадер на том, что уже на диске.
+bool SceneRender::load_demo_props(const std::filesystem::path& assets_root) {
+    struct PropDef {
+        const char* file;
+        glm::vec3 pos;
+        float yaw;
+    };
+    const PropDef defs[] = {
+        {"boulder01", {-5.0f, 0.0f, -4.0f}, 25.0f},
+        {"altar01", {4.5f, 0.0f, -5.5f}, -40.0f},
+        {"coffin01", {-6.5f, 0.0f, 3.5f}, 10.0f},
+        {"memorial01", {6.0f, 0.0f, 4.0f}, 200.0f},
+        {"animal_skull01", {-1.0f, 0.0f, 6.5f}, 65.0f},
+    };
+
+    std::size_t loaded = 0;
+    for (const PropDef& def : defs) {
+        const std::filesystem::path glb = assets_root / "models" /
+                                           (std::string(def.file) + ".glb");
+        const GlbModel* model = mesh_pool_.load(glb);
+        if (model == nullptr) {
+            continue;  // ассеты не переданы/битые — сцена деградирует до куба
+        }
+        Prop prop;
+        prop.model = model;
+        prop.position = def.pos;
+        prop.yaw = def.yaw;
+        // Модели конвейера origin-центрированы (min_y ≈ −H/2): ставим на пол.
+        prop.y_offset = -model->bounds_min.y;
+        props_.push_back(prop);
+        ++loaded;
+        std::printf("unavoidable: prop %s: %zu verts, bounds %.1f×%.1f×%.1f м\n",
+                    def.file, model->vertex_total,
+                    model->bounds_max.x - model->bounds_min.x,
+                    model->bounds_max.y - model->bounds_min.y,
+                    model->bounds_max.z - model->bounds_min.z);
+    }
+    std::printf("unavoidable: %zu/%zu demo props loaded\n", loaded,
+                sizeof(defs) / sizeof(defs[0]));
+    return loaded > 0;
+}
+
+void SceneRender::draw_props() {
+    if (props_.empty()) {
+        return;
+    }
+    for (const Prop& prop : props_) {
+        glm::mat4 model = glm::translate(glm::mat4(1.0f), prop.position);
+        model = glm::rotate(model, glm::radians(prop.yaw), glm::vec3(0, 1, 0));
+        // y_offset ставит origin-центрированную модель на пол: translate по Y
+        // ПОСЛЕ rotate — поворот вокруг своего центра не поднимает пол.
+        model = glm::translate(model, glm::vec3(0.0f, prop.y_offset, 0.0f));
+        const glm::mat4 mvp = camera_.projection() * camera_.view() * model;
+        gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+        gl::UniformMatrix4fv(u_model_, 1, GL_FALSE, glm::value_ptr(model));
+        for (const GlbModelPart& part : prop.model->parts) {
+            if (part.texture != 0) {
+                gl::BindTexture(GL_TEXTURE_2D, part.texture);
+                gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
+            } else {
+                gl::BindTexture(GL_TEXTURE_2D, grid_tex_);
+                // baseColorFactor как тинт: без текстуры albedo = белый 1×1
+                // был бы невыносимо ярким.
+                gl::Uniform3f(u_tint_, part.base_color[0], part.base_color[1],
+                              part.base_color[2]);
+            }
+            gl::BindVertexArray(part.vao);
+            gl::DrawElements(GL_TRIANGLES, static_cast<int>(part.index_count),
+                             GL_UNSIGNED_INT, nullptr);
+            gl::BindVertexArray(0);
+        }
+    }
+    gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
 }
 
 void SceneRender::draw_ground() {
@@ -375,6 +459,9 @@ void SceneRender::draw(const glm::mat4& model_matrix) {
     // Куб по модельной матрице: MVP-порядок (model * view * proj) проверяется
     // на подвижном объекте. Позицию передаёт App из физики (b3Body_GetPosition).
     draw_box(model_matrix);
+
+    // Этап 2: реальные пропы поверх земли (куб — «герой», рисуем после).
+    draw_props();
 
     gl::BindTexture(GL_TEXTURE_2D, 0);
     gl::UseProgram(0);

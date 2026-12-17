@@ -7,18 +7,22 @@
 // через gl_loader, никаких структур SDL в интерфейсе.
 
 #include <cstddef>
+#include <filesystem>
+#include <vector>
 
 #include <glm/glm.hpp>
 
 #include "camera.h"
 #include "gl_loader.h"
+#include "glb_mesh.h"
 
 namespace unav {
 
 class SceneRender {
 public:
-    // aspect — отношение сторон окна; используется камерой внутри.
-    bool init(float aspect);
+    // aspect — отношение сторон окна; assets_root — каталог assets/ для
+    // демо-пропов этапа 2 (может не существовать: сцена останется кубом).
+    bool init(float aspect, const std::filesystem::path& assets_root);
     void shutdown();
 
     void resize(std::size_t width, std::size_t height);
@@ -37,6 +41,16 @@ private:
     // этап 1 ещё без ассет-пайплайна; stb_image подключим на этапе 2).
     unsigned make_grid_texture();
 
+    // Демо-пропы этапа 2: реальный GLB на сетке (заглушки кубов — в прошлое).
+    struct Prop {
+        const GlbModel* model = nullptr;  // из MeshPool
+        glm::vec3 position{0.0f};
+        float yaw = 0.0f;                // поворот вокруг Y
+        float y_offset = 0.0f;            // модели origin в центре → ставим на пол
+    };
+    bool load_demo_props(const std::filesystem::path& assets_root);
+    void draw_props();
+
     // Куб по модельной матрице (MVP-порядок glm проверяется на живом объекте).
     void draw_box(const glm::mat4& model);
     void draw_ground();
@@ -50,6 +64,8 @@ private:
     unsigned ground_ebo_ = 0;
     unsigned grid_tex_ = 0;
 
+    MeshPool mesh_pool_;
+
     // Uniform-позиции (кэш после линковки).
     int u_mvp_ = -1;
     int u_model_ = -1;
@@ -62,6 +78,8 @@ private:
     int u_fog_density_ = -1;
 
     std::size_t index_count_ = 0;
+
+    std::vector<Prop> props_;
 
     Camera camera_;
 };

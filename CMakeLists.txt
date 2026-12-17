@@ -109,6 +109,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/third_party/SDL ${CMAKE_BINARY_DIR}
 add_library(unavoidable_core STATIC
     src/app.cpp
     src/camera.cpp
+    src/glb_mesh.cpp
     src/input.cpp
     src/physics_world.cpp
     src/player.cpp
@@ -121,6 +122,7 @@ target_include_directories(unavoidable_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${UNAV_GL_INCLUDE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/glm
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
 # dl: dlopen/dlsym для GL-функций на Linux. Windows это не нужно (opengl32
 # грузится автоматически, а функции мы получаем через wglGetProcAddress,
@@ -172,5 +174,40 @@ endif()
 add_test(NAME glb_audit_test COMMAND glb_audit_test
          ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools/audit_glb.py)
 
+# ── Stage-2 loader test: cgltf+stb parse fixtures headless (no GL) ──────────
+# Закрепляет поведение parse_glb ДО реальных ассетов: валидная фикстура
+# разбирается (3 вершины, 3 индекса, PNG 1×1 декодирован), битая (bufferView
+# за границей buffer) отвергается, файл-мусор отвергается, несуществующий
+# файл отвергается. Ассеты Godot-эры (модель с 45k вершин) прогоняются
+# скриншот-верификацией, не этим тестом.
+add_executable(glb_loader_test tests/glb_loader_test.cpp)
+target_link_libraries(glb_loader_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(glb_loader_test PRIVATE /utf-8)
+endif()
+add_test(NAME glb_loader_test COMMAND glb_loader_test
+         ${CMAKE_CURRENT_SOURCE_DIR})
+
 # ── CI-friendly convenience: ctest summary ────────────────────────────────
 set(CTEST_OUTPUT_ON_FAILURE ON CACHE BOOL "" FORCE)
+
+# ── Этап 2.0.1: MSVC-дефайни для ВСЕХ наших целей (core + main + тесты) ─────
+#   * _CRT_SECURE_NO_WARNINGS — иначе C4996 на каждом fopen/strncpy: их сыпет
+#     vendored cgltf.h (CGLTF_IMPLEMENTATION компилируется в glb_mesh.cpp)
+#     и stb_image.h; править сторонние либы — не вариант, а у MS их CRT-
+#     «безопасные» двойники (fopen_s) вне стандарта. Тесты тоже зовут
+#     std::fopen (glb_audit_test пишет манифест, glb_loader_test — мусор).
+#   * NOMINMAX — страховка на случай, если windows.h дотянулся до TU МИМО
+#     gl_loader.h (guard в заголовке — первичная защита, glcorearb.h сам её
+#     не ставит, в отличие от SDL-заголовков). Макросы min/max ломают
+#     glm::min(vec3,vec3) даже после «glm::» (C2589 + C2676).
+if(MSVC)
+    foreach(_unav_target
+            unavoidable_core unavoidable physics_smoke player_move_test
+            glb_audit_test glb_loader_test)
+        target_compile_definitions(${_unav_target} PRIVATE
+            _CRT_SECURE_NO_WARNINGS
+            NOMINMAX
+        )
+    endforeach()
+endif()

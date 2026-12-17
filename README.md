@@ -16,11 +16,14 @@ unavoidable/
 │   ├── app.{h,cpp}       # окно SDL3 + игровой цикл (fixed timestep)
 │   ├── input.{h,cpp}     # карта действий: физ. клавиши → игровые действия
 │   ├── physics_world.{h,cpp}  # обёртка над Box3D
+│   ├── player.{h,cpp}    # капсула-герой: WASD/спринт/присед (этап 2.2)
 │   ├── camera.{h,cpp}    # ортографическая изометрия 45°/30°, зум, follow
-│   ├── scene_render.{h,cpp}  # lit-шейдер, туман, сетка 1×1 м, куб
+│   ├── glb_mesh.{h,cpp}  # GLB-лоадер (cgltf+stb) + MeshPool (этап 2)
+│   ├── scene_render.{h,cpp}  # lit-шейдер, туман, сетка, пропы из GLB
 │   └── gl_loader.{h,cpp} # загрузка функций OpenGL 3.3 core
 ├── tools/                # audit_glb.py (приёмка GLB), make_glb_fixture.py
-├── tests/                # physics_smoke + glb_audit_test + fixtures/
+├── tests/                # physics_smoke + glb_audit_test + glb_loader_test
+│                         # + player_move_test + fixtures/
 ├── assets/               # manifest.json + README: 75 моделей Godot-эры
 │                         # (GLB ~121 МБ — в git не входят, передача архивом)
 └── docs/
@@ -44,7 +47,8 @@ libXi, libXrandr, libXfixes, libxkbcommon — runtime .so достаточно, 
 cmake --preset default
 cmake --build --preset default -j
 ctest --preset default            # physics_smoke + glb_audit_test
-./build/default/unavoidable       # сценка «куб на сетке» под изометрией
+                                   # + player_move_test + glb_loader_test
+./build/default/unavoidable       # сценка: герой + 5 GLB-пропов на сетке
 ```
 
 ### Windows (PowerShell)
@@ -101,3 +105,15 @@ WASD — движение относительно камеры (W — «вве�
 Diablo-типа: по периметру пола невидимые стены, упасть с края нельзя.
 Заголовок окна показывает FPS, зум, «на земле» и присед.
 Отладочный режим: `--screenshot=<путь>` — кадр в BMP без дисплея (CI/Xvfb).
+
+## Сцена (этап 2)
+
+GLB-лоадер (cgltf + stb_image) подключён к рендеру: на поляне вокруг
+спавна стоят 5 текстурированных моделей конвейера asset-forge
+(boulder01, altar01, coffin01, memorial01, animal_skull01 — ~45 тыс.
+вершин каждая, embedded-PNG albedo, мипмапы). Ассетов нет на диске —
+сцена честно деградирует до «куб на сетке» с сообщением в логе.
+Модели origin-центрированы конвейером (~2 м в габарите), при спавне
+ставятся на пол по bounds-min из POSITION min/max. Кит зданий
+(7 GLB по Roadmap) ещё не сгенерирован — дома из модулей появятся
+на этапе 3 вместе с Diablo-скрыванием ближних стен (записано в диздок).
