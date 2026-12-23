@@ -1,9 +1,9 @@
-// Этап 0→2.2: реализация App. Этап 2.2 — мувмент в духе Diablo: WASD
-// camera-relative (W — «вверх экрана» относительно взгляда камеры), спринт
-// Shift, присед LCtrl для стелса, прыжков нет; по краю пола — невидимые
-// стены (упасть с края нельзя). Камера следует за героем, зум — колесом.
-// Специфика среды: песочница без дисплея, прогон под Xvfb; если окно не
-// создаётся, печатаем понятную ошибку (не молчим).
+// Этап 0→3: реализация App. Этап 3 — мир-сцена из зоны JSON: дома
+// (процедурные стены + крыши, коллизия бокс-хуллами), пропы/лут из GLB,
+// периметр по краю поляны, Diablo-скрытие ближних стен, когда игрок
+// внутри дома. Мувмент — этап 2.2: WASD camera-relative, спринт Shift,
+// присед LCtrl, прыжков нет. Специфика среды: песочница без дисплея,
+// прогон под Xvfb; если окно не создаётся, печатаем понятную ошибку.
 
 #include "app.h"
 
@@ -22,18 +22,9 @@ namespace unav {
 
 namespace {
 
-// Спавн игрока: над полом (пол в y=0), падение с высоты — «оживает» сразу.
-constexpr float kPlayerSpawnY = 4.0f;
-// Статический пол физики: тонкая плита 120×120 м (полуразмеры!), y=-0.5.
-constexpr float kFloorHalfXZ = 60.0f;
-constexpr float kFloorHalfY = 0.5f;
-// Невидимые стены (Diablo-правило): 4 статик-бокса по периметру пола.
-// Высота 4 м — капсула в прыжке... прыжков нет, но projectile/магия этапа 3+
-// не должны перелетать стену; толщина 1 м — устойчивость рейкастов/контактов.
-// Не регистрируются в рендере → «невидимые», игрок упирается в край пола
-// и не может упасть с обрыва.
-constexpr float kWallHeight = 4.0f;
-constexpr float kWallHalfThickness = 0.5f;
+// Фолбэк спавна: зона не далась или точки «player» нет — центр поляны,
+// y=4: падение «оживляет» физику и не пересекается с домами.
+constexpr glm::vec3 kDefaultSpawn{0.0f, 4.0f, 0.0f};
 
 }  // namespace
 
@@ -98,35 +89,59 @@ bool App::init() {
     const char* version = reinterpret_cast<const char*>(gl::GetString(GL_VERSION));
     std::printf("unavoidable: GL context: %s\n", version ? version : "?");
 
+    // Зона этапа 3: мир-сцена из JSON. Грузим ДО сцены: рендеру нужны
+    // габарит земли и список пропов. Нет файла/битый — выходим с ошибкой:
+    // сцена без зоны больше не имеет смысла (пол и периметр строит зона).
+    zone_ = Zone::load(assets_root_ / "zone_village.json");
+    if (zone_ == nullptr) {
+        std::fprintf(stderr, "unavoidable: zone load failed\n");
+        return false;
+    }
+
     int w = kWindowWidth, h = kWindowHeight;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
-    if (!scene_.init(static_cast<float>(w) / static_cast<float>(h), assets_root_)) {
+    if (!scene_.init(static_cast<float>(w) / static_cast<float>(h), assets_root_,
+                     zone_.get())) {
         std::fprintf(stderr, "unavoidable: scene renderer init failed\n");
         return false;
     }
 
-    // Физика: пол + невидимый периметр + игрок. Рендер и физика разделены
-    // (план, раздел 4.2): Box3D ничего не знает о графике, рендер — о хуллах.
-    physics_.create_static_box(0.0f, -kFloorHalfY, 0.0f,
-                               kFloorHalfXZ, kFloorHalfY, kFloorHalfXZ);
-    // Стены: центры на краю пола, низ совпадает с низом плиты (y=0 стык).
-    // Длина стены = сторона пола + 2 толщины — углы перекрываются без щелей.
-    const float wall_cy = -kFloorHalfY + kWallHeight / 2.0f;
-    const float wall_half_len = kFloorHalfXZ + kWallHalfThickness;
-    physics_.create_static_box(0.0f, wall_cy, -(kFloorHalfXZ + kWallHalfThickness),
-                               wall_half_len, kWallHeight / 2.0f, kWallHalfThickness);
-    physics_.create_static_box(0.0f, wall_cy, +(kFloorHalfXZ + kWallHalfThickness),
-                               wall_half_len, kWallHeight / 2.0f, kWallHalfThickness);
-    physics_.create_static_box(-(kFloorHalfXZ + kWallHalfThickness), wall_cy, 0.0f,
-                               kWallHalfThickness, kWallHeight / 2.0f, wall_half_len);
-    physics_.create_static_box(+(kFloorHalfXZ + kWallHalfThickness), wall_cy, 0.0f,
-                               kWallHalfThickness, kWallHeight / 2.0f, wall_half_len);
-    if (!player_.init(physics_, glm::vec3(0.0f, kPlayerSpawnY, 0.0f))) {
+    // Физика из зоны (общий путь с zone_test): пол + периметр + стены
+    // домов. Рендер и физика разделены (план, раздел 4.2).
+    build_zone_physics(*zone_, physics_);
+    build_zone_blockers(*zone_, physics_, &App::prop_bounds_of, this);
+
+    // Спавн игрока: точка из зоны (по имени, --spawn=), фолбэк — центр.
+    glm::vec3 spawn = kDefaultSpawn;
+    if (const ZoneSpawn* s = zone_->spawn(spawn_name_)) {
+        spawn = s->pos;
+    } else {
+        std::fprintf(stderr, "unavoidable: warning: spawn '%s' not found, "
+                             "using default\n", spawn_name_.c_str());
+    }
+    if (!player_.init(physics_, spawn)) {
         std::fprintf(stderr, "unavoidable: player body creation failed\n");
         return false;
     }
 
     return true;
+}
+
+const PropCollider* App::prop_bounds_of(void* ctx, const std::string& prefab) {
+    // Габариты префаба через уже загруженную модель (MeshPool кэширует;
+    // здесь GL-контекст жив, поэтому грузим «в полную силу»).
+    App* app = static_cast<App*>(ctx);
+    const GlbModel* model =
+        app->scene_.mesh_pool().load_prefab(app->assets_root_, prefab);
+    if (model == nullptr) {
+        return nullptr;
+    }
+    static PropCollider col;   // один вызов за префаб за запуск — ок для
+    // возврата const-указателя; данные копируются в build_zone_blockers
+    // сразу, до следующего вызова.
+    col.bounds_min = model->bounds_min;
+    col.bounds_max = model->bounds_max;
+    return &col;
 }
 
 void App::shutdown() {
@@ -176,10 +191,30 @@ void App::update(const InputState& in, float dt) {
                          scene_.camera().right_xz(), dt);
 
     physics_.step(dt, kSubSteps);
+
+    // Камера следует за героем В FIXED-ШАГЕ, не в render: сглаживание —
+    // часть симуляции (Fix Your Timestep), иначе скорость камеры плывёт
+    // с fps (render-альфа в цикле) и в скриншот-прогреве с alpha=0 камера
+    // не сходилась вовсе (поймано пиксель-чеком этапа 3: герой внутри
+    // хижины рисовался у верхней кромки — камера осталась в (0,0,0)).
+    scene_.camera().update_follow(dt, player_.render_position());
+
+    // Diablo-скрытие по ПЕРЕКРЫТИЮ (ревью 3.1): стена между камерой и
+    // героем перекрывает героя → рендер рисует стаб (0.5 м) вместо
+    // стены, крыша скрыта. Луч герой→глаз текущего шага (камера только
+    // что обновлена). Физика скрытия не видит: стены на месте.
+    // --no-hide: сброс (A/B-верификация скриншотами).
+    if (!no_hide_) {
+        zone_->update_occlusion(player_.render_position(),
+                                scene_.camera().eye());
+    } else {
+        zone_->clear_occlusion();
+    }
+
     input_.end_frame();
 }
 
-void App::render(double alpha) {
+void App::render() {
     // Позиция игрока из физики → модельная матрица (масштаб — габариты
     // капсулы, а не единичный куб: силуэт 0.7×1.7×0.7 м). Вращения нет —
     // motion-локи держат капсулу вертикально.
@@ -188,11 +223,7 @@ void App::render(double alpha) {
     glm::mat4 model = glm::translate(glm::mat4(1.0f), pos);
     model = glm::scale(model, half * 2.0f);
 
-    // Камера следует за героем (сглаживание — в update_follow).
-    scene_.camera().update_follow(static_cast<float>(kFixedDt) * static_cast<float>(alpha),
-                                  model[3]);
-
-    scene_.draw(model);
+    scene_.draw(model, zone_.get());
     SDL_GL_SwapWindow(window_);
 }
 
@@ -228,24 +259,31 @@ void App::loop() {
         if (stats_.frame % 60 == 0) {
             char title[96];
             std::snprintf(title, sizeof(title),
-                          "unavoidable — stage 2.2 | %.1f fps | zoom %.2f%s%s",
+                          "unavoidable — stage 3 | %.1f fps | zoom %.2f%s%s",
                           stats_.fps, scene_.camera().zoom_level(),
                           player_.crouching() ? " | crouch" : "",
                           player_.grounded() ? " | ground" : "");
             SDL_SetWindowTitle(window_, title);
         }
 
-        render(accumulator / kFixedDt);
+        render();
         SDL_Delay(1);  // не зажимаем CPU, когда VSync нет
     }
 }
 
 int App::run(int argc, char** argv) {
-    // Разбор аргументов: --screenshot=<путь> — CI-режим верификации рендера.
+    // Разбор аргументов: --screenshot=<путь> — CI-режим верификации рендера;
+    // --spawn=<имя> — точка спавна из зоны (для скриншотов «внутри дома»);
+    // --no-hide — отключить Diablo-скрытие стен (A/B-верификация: разница
+    // кадров «внутри» с/без флага = вклад скрытия, ничего больше).
     for (int i = 1; i < argc; ++i) {
         if (std::strncmp(argv[i], "--screenshot=", 13) == 0) {
             screenshot_mode_ = true;
             screenshot_path_ = argv[i] + 13;
+        } else if (std::strncmp(argv[i], "--spawn=", 8) == 0) {
+            spawn_name_ = argv[i] + 8;
+        } else if (std::strncmp(argv[i], "--no-hide", 9) == 0) {
+            no_hide_ = true;
         }
     }
     assets_root_ = find_assets_root(argc > 0 ? argv[0] : "");
@@ -254,7 +292,7 @@ int App::run(int argc, char** argv) {
         shutdown();
         return 1;
     }
-    std::printf("unavoidable: stage 2.2 running (fixed dt=%.4f, substeps=%d)\n",
+    std::printf("unavoidable: stage 3 running (fixed dt=%.4f, substeps=%d)\n",
                 kFixedDt, kSubSteps);
 
     if (screenshot_mode_) {
@@ -263,7 +301,7 @@ int App::run(int argc, char** argv) {
         for (int i = 0; i < 60; ++i) {
             poll_events();
             update(input_.state(), static_cast<float>(kFixedDt));
-            render(0.0);
+            render();
         }
         if (!save_screenshot(screenshot_path_.c_str())) {
             shutdown();

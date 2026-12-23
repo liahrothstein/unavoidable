@@ -1,4 +1,4 @@
-// Этап 2: реализация GLB-лоадера. Ключевые решения:
+// Этап 2→3.1: реализация GLB-лоадера. Ключевые решения:
 //
 // 1. Читаем файл ЦЕЛИКОМ в память и зовём cgltf_parse (не cgltf_parse_file):
 //    для GLB cgltf_parse сам находит JSON/BIN-чанки, а cgltf_load_buffers
@@ -6,18 +6,25 @@
 //    (данные в GLB-чанке, path передаём как NULL: buffers[0].data уже bin).
 //    Проверено по исходнику: data->bin выставляется парсером GLB, а
 //    load_buffers подставляет buffers[0].data = data->bin без диска.
-// 2. Вершины собираем interleaved через cgltf_accessor_read_float /
+// 2. НОДЫ НЕСУТ ТРАНСФОРМ (ревью этапа 3): все 75 моделей конвейера
+//    экспортированы Blender I/O v5.2.40, который печёт Y-up-конверсию
+//    в ноду: rotation = (+√2/2, 0, 0, +√2/2) — поворот +90° вокруг X
+//    (Z-up модели Blender лежат «на боку» в Y-up мире). Аудит этапа 0.5
+//    «scale=1, без трансформации» был про scale и ошибся в ротации.
+//    Фикс: итерируем меши через ноды сцены (cgltf_node_transform_world
+//    собирает TRS), матрица применяется к позициям/нормалям при чтении
+//    вершин, габариты считаются ПОСЛЕ трансформа (по фактическим
+//    вершинам, не по min/max аксессора — они в локальном Z-up).
+//    Глубина иерархии у конвейера — 1 нода, но цикл по нодам общий.
+// 3. Вершины собираем interleaved через cgltf_accessor_read_float /
 //    read_index — универсально (любой componentType), медленнее прямого
 //    каста, но счёт копий по 45k вершин на модель — не наш узкий путь
 //    (загрузка разовая). Заглушки: нет NORMAL → (0,1,0), нет TEXCOORD →
 //    planar-проекция по XZ (наши модели проходят аудит всегда, ветка —
 //    страховка против чужих GLB).
-// 3. Текстура: embedded PNG из bufferView (image->buffer_view) декодируем
+// 4. Текстура: embedded PNG из bufferView (image->buffer_view) декодируем
 //    stbi_load из памяти. Внешние URI-изображения не поддерживаем —
 //    конвейер встраивает PNG в GLB (аудит этапа 0.5: 75/75 embedded).
-// 4. Габариты — из min/max POSITION-аксессора: glTF требует их для
-//    POSITION, пересчитывать по вершинам не нужно. Нода одна, scale=1,
-//    world-transform = identity → габариты локальные = мировые.
 
 #include "glb_mesh.h"
 
@@ -157,11 +164,65 @@ std::unique_ptr<GlbDocument> parse_glb(const std::filesystem::path& path) {
     }
 
     auto doc = std::make_unique<GlbDocument>();
+
+    // Меши — через ноды сцены: у нод бывает TRS-трансформ (Blender I/O
+    // печёт Y-up-конверсию как rotation +90°X — см. шапку). Итерация по
+    // нодам даёт матрицу; меши вне сцены (не должно быть, но чужие GLB
+    // бывают) попадают с identity.
+    const cgltf_scene* scene = data->scene != nullptr ? data->scene
+                                   : (data->scenes_count > 0 ? &data->scenes[0]
+                                                              : nullptr);
+    std::vector<const cgltf_node*> draw_nodes;
+    if (scene != nullptr) {
+        for (cgltf_size i = 0; i < scene->nodes_count; ++i) {
+            draw_nodes.push_back(scene->nodes[i]);
+        }
+    }
+    // Рекурсия по детям: иерархия у конвейера плоская, но цикл общий.
+    for (std::size_t i = 0; i < draw_nodes.size(); ++i) {
+        const cgltf_node* n = draw_nodes[i];
+        for (cgltf_size c = 0; c < n->children_count; ++c) {
+            draw_nodes.push_back(n->children[c]);
+        }
+    }
+    // Фолбэк: сцены нет — все меши как есть (identity-трансформ).
+    if (draw_nodes.empty()) {
+        for (cgltf_size m = 0; m < data->meshes_count; ++m) {
+            for (cgltf_size n = 0; n < data->nodes_count; ++n) {
+                if (data->nodes[n].mesh == &data->meshes[m]) {
+                    draw_nodes.push_back(&data->nodes[n]);
+                    break;
+                }
+            }
+        }
+    }
+
     bool bounds_known = false;
 
-    // Все меши сцены → один документ (у наших моделей один, цикл общий).
-    for (cgltf_size m = 0; m < data->meshes_count; ++m) {
-        const cgltf_mesh& mesh = data->meshes[m];
+    for (const cgltf_node* node : draw_nodes) {
+        if (node->mesh == nullptr) {
+            continue;
+        }
+        // Матрица ноды (TRS или matrix): cgltf_node_transform_world
+        // собирает с предками; для вершин — mat4(glm, столбцовый).
+        cgltf_float world[16] = {1.0f, 0.0f, 0.0f, 0.0f,
+                                  0.0f, 1.0f, 0.0f, 0.0f,
+                                  0.0f, 0.0f, 1.0f, 0.0f,
+                                  0.0f, 0.0f, 0.0f, 1.0f};
+        cgltf_node_transform_world(node, world);
+        const glm::mat4 node_matrix(world[0], world[1], world[2], world[3],
+                                    world[4], world[5], world[6], world[7],
+                                    world[8], world[9], world[10], world[11],
+                                    world[12], world[13], world[14], world[15]);
+        // Нормали — только ротация (inverse-transpose 3×3; при
+        // равномерном scale матрица ротации достаточна — конвейер
+        // scale=1, для чужих GLB с неравномерным scale слегка неточно,
+        // normalize в шейдере сгладит).
+        glm::mat3 normal_matrix(node_matrix);
+        const bool has_transform = node->has_matrix || node->has_rotation ||
+                                   node->has_scale || node->has_translation;
+
+        const cgltf_mesh& mesh = *node->mesh;
         for (cgltf_size p = 0; p < mesh.primitives_count; ++p) {
             const cgltf_primitive& prim = mesh.primitives[p];
             if (prim.type != cgltf_primitive_type_triangles) {
@@ -188,14 +249,12 @@ std::unique_ptr<GlbDocument> parse_glb(const std::filesystem::path& path) {
             GlbSubMesh sub;
             const cgltf_size vcount = pos->count;
             sub.vertices.reserve(static_cast<std::size_t>(vcount) * 8);
-            if (pos->has_min && pos->has_max && !bounds_known) {
-                doc->bounds_min = glm::vec3(pos->min[0], pos->min[1], pos->min[2]);
-                doc->bounds_max = glm::vec3(pos->max[0], pos->max[1], pos->max[2]);
-                bounds_known = true;
-            }
 
             // Interleaved-вершины; нормали/UV — заглушки при отсутствии
-            // (наши модели всегда с ними, ветка — страховка).
+            // (наши модели всегда с ними, ветка — страховка). Позиции и
+            // нормали — в world-пространстве ноды (габариты считаем по
+            // фактическим вершинам ПОСЛЕ трансформа: min/max аксессора
+            // лежат в локальных Z-up координатах и неприменимы).
             glm::vec3 vmin(0.0f), vmax(0.0f);
             bool verts_bounds = false;
             for (cgltf_size v = 0; v < vcount; ++v) {
@@ -205,27 +264,30 @@ std::unique_ptr<GlbDocument> parse_glb(const std::filesystem::path& path) {
                 cgltf_accessor_read_float(pos, v, pf, 3);
                 if (nrm != nullptr) cgltf_accessor_read_float(nrm, v, nf, 3);
                 if (uv != nullptr) cgltf_accessor_read_float(uv, v, uf, 2);
-                sub.vertices.push_back(pf[0]);
-                sub.vertices.push_back(pf[1]);
-                sub.vertices.push_back(pf[2]);
-                sub.vertices.push_back(nf[0]);
-                sub.vertices.push_back(nf[1]);
-                sub.vertices.push_back(nf[2]);
+                glm::vec3 position(pf[0], pf[1], pf[2]);
+                glm::vec3 normal(nf[0], nf[1], nf[2]);
+                if (has_transform) {
+                    position = glm::vec3(node_matrix * glm::vec4(position, 1.0f));
+                    normal = normal_matrix * normal;
+                }
+                sub.vertices.push_back(position.x);
+                sub.vertices.push_back(position.y);
+                sub.vertices.push_back(position.z);
+                sub.vertices.push_back(normal.x);
+                sub.vertices.push_back(normal.y);
+                sub.vertices.push_back(normal.z);
                 sub.vertices.push_back(uf[0]);
                 sub.vertices.push_back(uf[1]);
-                // Фолбэк-габариты по фактическим вершинам: min/max POSITION
-                // обязателен по glTF, но чужие экспортёры бывают ватные.
-                const glm::vec3 pv(pf[0], pf[1], pf[2]);
                 if (!verts_bounds) {
-                    vmin = pv;
-                    vmax = pv;
+                    vmin = position;
+                    vmax = position;
                     verts_bounds = true;
                 } else {
-                    vmin = glm::min(vmin, pv);
-                    vmax = glm::max(vmax, pv);
+                    vmin = glm::min(vmin, position);
+                    vmax = glm::max(vmax, position);
                 }
             }
-            if (!bounds_known && verts_bounds) {
+            if (verts_bounds && !bounds_known) {
                 doc->bounds_min = vmin;
                 doc->bounds_max = vmax;
                 bounds_known = true;
@@ -331,6 +393,16 @@ unsigned upload_texture(const GlbSubMesh& sub) {
 }
 
 }  // namespace
+
+const GlbModel* MeshPool::load_prefab(const std::filesystem::path& assets_root,
+                                      const std::string& name) {
+    // Префабы зоны лежат в models/; empty-имя — опечатка в JSON, не ходим
+    // по директориям.
+    if (name.empty()) {
+        return nullptr;
+    }
+    return load(assets_root / "models" / (name + ".glb"));
+}
 
 const GlbModel* MeshPool::load(const std::filesystem::path& path) {
     const std::string key = path.string();

@@ -10,6 +10,8 @@
 
 #include <cstdio>
 
+#include <glm/glm.hpp>   // glm::radians (core)
+
 namespace unav {
 
 PhysicsWorld::PhysicsWorld() {
@@ -42,6 +44,27 @@ b3BodyId PhysicsWorld::create_static_box(float cx, float cy, float cz,
     b3BodyId body = b3CreateBody(world_, &def);
 
     // b3MakeBoxHull принимает ПОЛУразмеры: пол 100×100 м → hx=hz=50.
+    b3BoxHull box = b3MakeBoxHull(hx, hy, hz);
+    b3ShapeDef shape_def = b3DefaultShapeDef();
+    b3CreateHullShape(body, &shape_def, &box.base);
+    return body;
+}
+
+b3BodyId PhysicsWorld::create_static_box_rot(float cx, float cy, float cz,
+                                             float hx, float hy, float hz,
+                                             float yaw_deg) {
+    // Как create_static_box, но тело повёрнуто вокруг +Y: хулл задаётся в
+    // локальных осях (как и рендерная модельная матрица дома), кватернион —
+    // правое вращение, та же конвенция, что у glm::rotate (проверено
+    // соответствием матриц поворота вокруг Y).
+    b3BodyDef def = b3DefaultBodyDef();
+    def.position.x = cx;
+    def.position.y = cy;
+    def.position.z = cz;
+    const float r = glm::radians(yaw_deg);
+    def.rotation = b3MakeQuatFromAxisAngle(b3Vec3_axisY, r);
+    b3BodyId body = b3CreateBody(world_, &def);
+
     b3BoxHull box = b3MakeBoxHull(hx, hy, hz);
     b3ShapeDef shape_def = b3DefaultShapeDef();
     b3CreateHullShape(body, &shape_def, &box.base);

@@ -110,11 +110,14 @@ add_library(unavoidable_core STATIC
     src/app.cpp
     src/camera.cpp
     src/glb_mesh.cpp
+    src/gl_loader.cpp
     src/input.cpp
+    src/mini_json.cpp
     src/physics_world.cpp
     src/player.cpp
     src/scene_render.cpp
-    src/gl_loader.cpp
+    src/zone.cpp
+    src/zone_build.cpp
 )
 add_library(unavoidable::core ALIAS unavoidable_core)
 
@@ -188,6 +191,19 @@ endif()
 add_test(NAME glb_loader_test COMMAND glb_loader_test
          ${CMAKE_CURRENT_SOURCE_DIR})
 
+# ── Stage-3 zone test: parser + collision + Diablo-trigger (headless) ──────
+# Закрепляет мир-сцену: мини-зона пишется во временный файл, парсится,
+# стены дома непроходимы для капсулы, дверной проём проходим, триггер
+# «внутри дома» срабатывает по XZ, периметр держит игрока, битый JSON
+# отвергается. Реальные ассеты не нужны — тест на данные, не на графику.
+add_executable(zone_test tests/zone_test.cpp)
+target_link_libraries(zone_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(zone_test PRIVATE /utf-8)
+endif()
+add_test(NAME zone_test COMMAND zone_test
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
 # ── CI-friendly convenience: ctest summary ────────────────────────────────
 set(CTEST_OUTPUT_ON_FAILURE ON CACHE BOOL "" FORCE)
 
@@ -204,7 +220,7 @@ set(CTEST_OUTPUT_ON_FAILURE ON CACHE BOOL "" FORCE)
 if(MSVC)
     foreach(_unav_target
             unavoidable_core unavoidable physics_smoke player_move_test
-            glb_audit_test glb_loader_test)
+            glb_audit_test glb_loader_test zone_test)
         target_compile_definitions(${_unav_target} PRIVATE
             _CRT_SECURE_NO_WARNINGS
             NOMINMAX

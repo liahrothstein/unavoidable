@@ -1,15 +1,18 @@
-// Этап 1: реализация сценического рендера. Ключевые решения:
+// Этап 1→3: реализация сценического рендера. Ключевые решения:
 //
 // 1. Один VBO на куб: 24 вершины (4 на грань, свои нормали/UV), 36 индексов.
-//    Земля — второй VBO с 4 вершинами, но тем же шейдером и атрибут-лейаутом.
+//    Земля — динамический квад по габариту зоны; шейдер и лейаут общие.
 // 2. MVP в шейдер передаём тремя отдельными матрицами (u_mvp, u_model):
-//    нормали для света считаем в world-space через u_model — на этапе 0-куба
-//    хватило бы и одной матрицы, но свет требует модельную отдельно.
-// 3. Туман — экспоненциальный (fog = 1 - exp(-d * density)): темнее к краям,
-//    дёшево, без рукавов по высоте. Цвет тумана = цвет фона: сетка тает в
-//    «выжженный лес», без резкой кромки видимой зоны.
-// 4. Сетка-текстура — процедурная, LINEAR + REPEAT: каждая клетка 1×1 м
-//    (план этапа 1: отладочная текстура соответствует масштабу Box3D).
+//    нормали для света считаем в world-space через u_model.
+// 3. Туман — экспоненциальный по ГОРИЗОНТАЛЬНОЙ дистанции от центра
+//    взгляда (не от глаза: орто-глаз в 50 м — иначе весь кадр тонет).
+// 4. Дома этапа 3 — те же боксы, что и герой: модельная матрица
+//    translate * rotateY * scale(2*half). Нормали осевые — R*S их не
+//    ломает (после normalize направление верное).
+// 5. Diablo-скрытие: у стен есть facing; игрок внутри дома (флаг из
+//    Zone::update_visibility, зона знает позицию игрока каждый шаг) →
+//    стены South/East (камера с юго-востока) и крыша НЕ рисуются.
+//    Физика при этом видит всё — скрытие чисто рендерное.
 
 #include "scene_render.h"
 
@@ -21,6 +24,8 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#include "zone.h"
+
 namespace unav {
 
 namespace {
@@ -31,12 +36,9 @@ namespace {
 // Нормализуется в шейдере.
 constexpr glm::vec3 kLightDir = glm::vec3(0.35f, 0.75f, 0.55f);
 constexpr glm::vec3 kLightColor = glm::vec3(0.95f, 0.88f, 0.78f);
-// Туман = фон «выжженного леса» (как kBgColor в app.cpp).
+// Туман = фон «выжженного леса».
 constexpr glm::vec3 kFogColor = glm::vec3(0.07f, 0.06f, 0.05f);
-// Плотность тумана — по ГОРИЗОНТАЛЬНОЙ дистанции от центра взгляда (не от
-// глаза!): орто-глаз в 50 м от цели, дистанция от глаза топит весь кадр
-// в 75% тумана (поймано на скриншоте: куб «пропал»). По центру взгляда:
-// экранная кромка ~12 м → 26%, угол ~30 м → 53% — края тают, центр чист.
+// Плотность тумана — по горизонтальной дистанции от центра взгляда.
 constexpr float kFogDensity = 0.025f;
 
 const char* kVertSrc = R"GLSL(#version 330 core
@@ -44,7 +46,7 @@ layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec2 a_uv;
 
-uniform mat4 u_mvp;     // model * view * projection (порядок glm, столбцы)
+uniform mat4 u_mvp;     // proj * view * model (порядок glm, столбцы)
 uniform mat4 u_model;
 
 out vec3 v_world_pos;
@@ -72,7 +74,7 @@ uniform vec3 u_camera_pos;
 uniform vec3 u_fog_color;
 uniform float u_fog_density;
 uniform vec3 u_fog_center;   // центр взгляда: туман от него, не от глаза
-uniform vec3 u_tint = vec3(1.0);  // покраска albedo (куб ≠ земля)
+uniform vec3 u_tint = vec3(1.0);  // покраска albedo (куб ≠ земля ≠ стены)
 
 out vec4 frag_color;
 
@@ -89,9 +91,7 @@ void main() {
 
     vec3 lit = albedo * u_light_color * shade;
 
-    // Экспоненциальный туман по ГОРИЗОНТАЛЬНОЙ дистанции от центра взгляда:
-    // ортокамера «сидит» в 50 м от цели — дистанция от глаза затуманивала
-    // бы весь кадр равномерно. Центр кадра чистый, поляна тает по краям.
+    // Экспоненциальный туман по ГОРИЗОНТАЛЬНОЙ дистанции от центра взгляда.
     vec2 to_frag = v_world_pos.xz - u_fog_center.xz;
     float dist = length(to_frag);
     float fog = 1.0 - exp(-dist * u_fog_density);
@@ -144,17 +144,6 @@ const unsigned kBoxIndices[] = {
     16, 17, 18,  16, 18, 19,   // +Z
     20, 21, 22,  20, 22, 23,   // -Z
 };
-
-// Земля: одиночный квад 60×60 м с UV [0..60] — каждая клетка сетки = 1 м.
-// Y = -0.001, чтобы не драться с кубом за одну плоскость (z-fighting).
-const float kGroundVerts[] = {
-    -30.0f, -0.001f,  30.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f,
-     30.0f, -0.001f,  30.0f,  0.0f, 1.0f, 0.0f, 60.0f, 0.0f,
-     30.0f, -0.001f, -30.0f,  0.0f, 1.0f, 0.0f, 60.0f, 60.0f,
-    -30.0f, -0.001f, -30.0f,  0.0f, 1.0f, 0.0f,  0.0f, 60.0f,
-};
-
-const unsigned kGroundIndices[] = {0, 1, 2, 0, 2, 3};
 
 }  // namespace
 
@@ -210,7 +199,8 @@ unsigned SceneRender::make_grid_texture() {
     return tex;
 }
 
-bool SceneRender::init(float aspect, const std::filesystem::path& assets_root) {
+bool SceneRender::init(float aspect, const std::filesystem::path& assets_root,
+                       const Zone* zone) {
     unsigned vs = compile_shader(GL_VERTEX_SHADER, kVertSrc);
     if (vs == 0) return false;
     unsigned fs = compile_shader(GL_FRAGMENT_SHADER, kFragSrc);
@@ -260,6 +250,9 @@ bool SceneRender::init(float aspect, const std::filesystem::path& assets_root) {
     gl::BindVertexArray(vao_);
     gl::BindBuffer(GL_ARRAY_BUFFER, vbo_);
     gl::BufferData(GL_ARRAY_BUFFER, sizeof(kBoxVerts), kBoxVerts, GL_STATIC_DRAW);
+    gl::BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
+    gl::BufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(kBoxIndices), kBoxIndices,
+                   GL_STATIC_DRAW);
     gl::VertexAttribPointer(0, 3, GL_FLOAT, 0, 8 * sizeof(float),
                             reinterpret_cast<const void*>(0));
     gl::EnableVertexAttribArray(0);
@@ -269,16 +262,29 @@ bool SceneRender::init(float aspect, const std::filesystem::path& assets_root) {
     gl::VertexAttribPointer(2, 2, GL_FLOAT, 0, 8 * sizeof(float),
                             reinterpret_cast<const void*>(6 * sizeof(float)));
     gl::EnableVertexAttribArray(2);
+    gl::BindVertexArray(0);
 
-    // Земля — тот же VAO не годится (другой VBO): отдельные буферы.
+    // Земля: квад по габариту зоны (этап 3: поляна теперь из JSON).
+    // Y = -0.001, чтобы не драться со стенами за одну плоскость.
+    // UV [0..2*half] — каждая клетка сетки = 1 м.
+    const float half = zone != nullptr ? zone->ground_half() : 30.0f;
+    const float uv = half * 2.0f;
+    const float ground_verts[] = {
+        -half, -0.001f,  half,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f,
+         half, -0.001f,  half,  0.0f, 1.0f, 0.0f,  uv,   0.0f,
+         half, -0.001f, -half,  0.0f, 1.0f, 0.0f,  uv,   uv,
+        -half, -0.001f, -half,  0.0f, 1.0f, 0.0f,  0.0f, uv,
+    };
+    const unsigned ground_indices[] = {0, 1, 2, 0, 2, 3};
     gl::GenVertexArrays(1, &ground_vao_);
     gl::GenBuffers(1, &ground_vbo_);
     gl::GenBuffers(1, &ground_ebo_);
     gl::BindVertexArray(ground_vao_);
     gl::BindBuffer(GL_ARRAY_BUFFER, ground_vbo_);
-    gl::BufferData(GL_ARRAY_BUFFER, sizeof(kGroundVerts), kGroundVerts, GL_STATIC_DRAW);
+    gl::BufferData(GL_ARRAY_BUFFER, sizeof(ground_verts), ground_verts,
+                   GL_STATIC_DRAW);
     gl::BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ground_ebo_);
-    gl::BufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(kGroundIndices), kGroundIndices,
+    gl::BufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(ground_indices), ground_indices,
                    GL_STATIC_DRAW);
     gl::VertexAttribPointer(0, 3, GL_FLOAT, 0, 8 * sizeof(float),
                             reinterpret_cast<const void*>(0));
@@ -291,19 +297,16 @@ bool SceneRender::init(float aspect, const std::filesystem::path& assets_root) {
     gl::EnableVertexAttribArray(2);
     gl::BindVertexArray(0);
 
-    // Индексный буфер куба привязан к его VAO — отдельный EBO.
-    gl::BindVertexArray(vao_);
-    gl::BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
-    gl::BufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(kBoxIndices), kBoxIndices,
-                   GL_STATIC_DRAW);
-    gl::BindVertexArray(0);
-
     grid_tex_ = make_grid_texture();
 
-    // Этап 2: реальные GLB-пропы на сетке. Ассетов нет — остаёмся на кубе.
-    load_demo_props(assets_root);
+    // Этап 3: пропы и лут из зоны (асфальт этапа 2 с его хардкод-таблицей
+    // больше не нужен — расстановка живёт в zone_village.json).
+    assets_root_ = assets_root;
+    if (zone != nullptr) {
+        load_zone_props(*zone, assets_root);
+    }
 
-    // Depth-тест обязателен: куб и земля, три грани-куба сцены.
+    // Depth-тест обязателен: дома/герой/земля в одном кадре.
     gl::Enable(GL_DEPTH_TEST);
     gl::DepthFunc(GL_LESS);
 
@@ -347,50 +350,39 @@ void SceneRender::resize(std::size_t width, std::size_t height) {
     camera_.set_aspect(static_cast<float>(width) / static_cast<float>(height));
 }
 
-// ── Этап 2: демо-пропы из GLB ──────────────────────────────────────────────
+// ── Этап 3: пропы и лут из зоны ─────────────────────────────────────────────
 
-// Расстановка контрольной точки этапа 2: 5 пропов вокруг спавна игрока,
-// в радиусе видимости камеры (полуширина 12 м), не на дороге игрока.
-// Кит зданий (7 GLB) ещё не передан — дома из модулей останутся на этап 3,
-// здесь проверяем лоадер на том, что уже на диске.
-bool SceneRender::load_demo_props(const std::filesystem::path& assets_root) {
-    struct PropDef {
-        const char* file;
-        glm::vec3 pos;
-        float yaw;
-    };
-    const PropDef defs[] = {
-        {"boulder01", {-5.0f, 0.0f, -4.0f}, 25.0f},
-        {"altar01", {4.5f, 0.0f, -5.5f}, -40.0f},
-        {"coffin01", {-6.5f, 0.0f, 3.5f}, 10.0f},
-        {"memorial01", {6.0f, 0.0f, 4.0f}, 200.0f},
-        {"animal_skull01", {-1.0f, 0.0f, 6.5f}, 65.0f},
-    };
-
+bool SceneRender::load_zone_props(const Zone& zone,
+                                  const std::filesystem::path& assets_root) {
     std::size_t loaded = 0;
-    for (const PropDef& def : defs) {
-        const std::filesystem::path glb = assets_root / "models" /
-                                           (std::string(def.file) + ".glb");
-        const GlbModel* model = mesh_pool_.load(glb);
+    std::size_t wanted = 0;
+    // Пропы и лут — один список отрисовки (лут визуально тот же GLB;
+    // интерактивные точки лута появятся на этапе 7).
+    std::vector<ZoneProp> all;
+    all.reserve(zone.props().size() + zone.loot().size());
+    for (const ZoneProp& p : zone.props()) {
+        all.push_back(p);
+    }
+    for (const ZoneProp& p : zone.loot()) {
+        all.push_back(p);
+    }
+
+    for (const ZoneProp& zp : all) {
+        ++wanted;
+        const GlbModel* model = mesh_pool_.load_prefab(assets_root, zp.prefab);
         if (model == nullptr) {
-            continue;  // ассеты не переданы/битые — сцена деградирует до куба
+            continue;   // сообщение уже напечатал MeshPool
         }
         Prop prop;
         prop.model = model;
-        prop.position = def.pos;
-        prop.yaw = def.yaw;
+        prop.position = zp.pos;
+        prop.yaw = zp.yaw;
         // Модели конвейера origin-центрированы (min_y ≈ −H/2): ставим на пол.
         prop.y_offset = -model->bounds_min.y;
         props_.push_back(prop);
         ++loaded;
-        std::printf("unavoidable: prop %s: %zu verts, bounds %.1f×%.1f×%.1f м\n",
-                    def.file, model->vertex_total,
-                    model->bounds_max.x - model->bounds_min.x,
-                    model->bounds_max.y - model->bounds_min.y,
-                    model->bounds_max.z - model->bounds_min.z);
     }
-    std::printf("unavoidable: %zu/%zu demo props loaded\n", loaded,
-                sizeof(defs) / sizeof(defs[0]));
+    std::printf("unavoidable: %zu/%zu zone props loaded\n", loaded, wanted);
     return loaded > 0;
 }
 
@@ -427,13 +419,141 @@ void SceneRender::draw_props() {
     gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
 }
 
+// ── Этап 3.1: дома — боксы стен/крыш, скрытие по перекрытию ────────────────
+
+void SceneRender::draw_zone_houses(const Zone& zone) {
+    for (const ZoneHouse& house : zone.houses()) {
+        for (const ZoneWall& wall : house.walls) {
+            draw_wall_box(wall, house.wall_color, house.roof_color);
+        }
+    }
+}
+
+// Бокс одной стены (фолбэк без кита): скрытая → тёмный стаб 0.5 м,
+// крыша скрыта целиком; обычная — бокс с тинтом цвета стены/крыши.
+void SceneRender::draw_wall_box(const ZoneWall& wall, const glm::vec3& wall_tint,
+                                const glm::vec3& roof_tint) {
+    if (wall.hidden) {
+        if (wall.is_roof) {
+            return;
+        }
+        glm::mat4 model = glm::translate(glm::mat4(1.0f),
+            glm::vec3(wall.center.x, kStubHeight / 2.0f, wall.center.z));
+        model = glm::rotate(model, glm::radians(wall.yaw), glm::vec3(0, 1, 0));
+        model = glm::scale(model,
+            glm::vec3(wall.half.x * 2.0f, kStubHeight,
+                      wall.half.z * 2.0f));
+        draw_box_tinted(model, wall_tint);
+        return;
+    }
+    glm::mat4 model = glm::translate(glm::mat4(1.0f), wall.center);
+    model = glm::rotate(model, glm::radians(wall.yaw), glm::vec3(0, 1, 0));
+    model = glm::scale(model, wall.half * 2.0f);
+    draw_box_tinted(model, wall.is_roof ? roof_tint : wall_tint);
+}
+
+// ── Кит зданий (3.2.2): GLB-модули вместо боксов ───────────────────────────
+
+// Ленивый кэш префабов кита (bld_*): грузим через MeshPool один раз.
+const GlbModel* SceneRender::kit_model(const std::string& prefab) {
+    auto it = kit_models_.find(prefab);
+    if (it != kit_models_.end()) {
+        return it->second;   // может быть nullptr — «не грузится»
+    }
+    const GlbModel* m = mesh_pool_.load_prefab(assets_root_, prefab);
+    kit_models_[prefab] = m;
+    return m;
+}
+
+// Отрисовка одного GLB-модуля кита на позиции ZoneProp: translate →
+// rotate(yaw) → scale → Y-подъём (модели origin-центрированы, пол меша
+// ниже origin на |bounds_min.y| — стабы имеют пол на −0.72 ед.).
+// Метод класса: нужен camera_/uniform-кэш.
+void SceneRender::draw_kit_module(const GlbModel* model, const ZoneProp& p) {
+    glm::mat4 model_m = glm::translate(glm::mat4(1.0f), p.pos);
+    model_m = glm::rotate(model_m, glm::radians(p.yaw), glm::vec3(0, 1, 0));
+    model_m = glm::scale(model_m, glm::vec3(p.scale));
+    model_m = glm::translate(model_m, glm::vec3(0.0f, -model->bounds_min.y, 0.0f));
+    const glm::mat4 mvp = camera_.projection() * camera_.view() * model_m;
+    gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+    gl::UniformMatrix4fv(u_model_, 1, GL_FALSE, glm::value_ptr(model_m));
+    for (const GlbModelPart& part : model->parts) {
+        if (part.texture != 0) {
+            gl::BindTexture(GL_TEXTURE_2D, part.texture);
+            gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
+        } else {
+            gl::BindTexture(GL_TEXTURE_2D, grid_tex_);
+            gl::Uniform3f(u_tint_, part.base_color[0], part.base_color[1],
+                          part.base_color[2]);
+        }
+        gl::BindVertexArray(part.vao);
+        gl::DrawElements(GL_TRIANGLES, static_cast<int>(part.index_count),
+                         GL_UNSIGNED_INT, nullptr);
+        gl::BindVertexArray(0);
+    }
+}
+
+void SceneRender::draw_house_kit(const ZoneHouse& house) {
+    for (const ZoneProp& p : house.kit_props) {
+        // Скрытый модуль (hidden_kit от occlusion): вместо полного меша —
+        // СТАБ нижней части стены (bld_wall_stub_*), та же позиция/поворот.
+        // Стабы крыши/углов не рисуем: крыше стаб не нужен (сверху),
+        // угловые столбы малы и почти никогда не перекрывают героя.
+        if (p.hidden_kit) {
+            if (p.prefab == "bld_roof_flat" || p.prefab == "bld_corner") {
+                continue;
+            }
+            // Стаб двери — на дверной модуль (проём читается в интерьере);
+            // окно внизу — глухая стена, как и plain.
+            const char* use_name = p.prefab == "bld_wall_door"
+                ? "bld_wall_stub_door" : "bld_wall_stub_plain";
+            const GlbModel* stub = kit_model(use_name);
+            if (stub != nullptr) {
+                draw_kit_module(stub, p);
+            } else {
+                // Фолбэк: тёмный бокс-стаб 0.5 м (как 3.1).
+                glm::mat4 model = glm::translate(glm::mat4(1.0f),
+                    glm::vec3(p.pos.x, kStubHeight / 2.0f, p.pos.z));
+                model = glm::rotate(model, glm::radians(p.yaw), glm::vec3(0, 1, 0));
+                model = glm::scale(model, glm::vec3(
+                    1.99f * p.scale, kStubHeight, 0.3f * p.scale));
+                draw_box_tinted(model, house.wall_color);
+            }
+            continue;
+        }
+        const GlbModel* m = kit_model(p.prefab);
+        if (m != nullptr) {
+            draw_kit_module(m, p);
+        }
+    }
+    gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
+}
+
+// ── Кадр ────────────────────────────────────────────────────────────────────
+
 void SceneRender::draw_ground() {
     gl::BindVertexArray(ground_vao_);
     gl::DrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
     gl::BindVertexArray(0);
 }
 
-void SceneRender::draw(const glm::mat4& model_matrix) {
+void SceneRender::draw_box_tinted(const glm::mat4& model, const glm::vec3& tint) {
+    const glm::mat4 mvp = camera_.projection() * camera_.view() * model;
+    gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+    gl::UniformMatrix4fv(u_model_, 1, GL_FALSE, glm::value_ptr(model));
+    gl::Uniform3f(u_tint_, tint.x, tint.y, tint.z);
+    // Герой и стены красятся СЕТКОЙ (плановая текстура этапа 1): после
+    // draw_props активна текстура последнего пропа — без явного бинда
+    // герой наследовал бы чужой albedo (поймано пиксель-чеком этапа 3:
+    // тинт героя давал чужие (255,152,90) вместо «ржавого» по сетке).
+    gl::BindTexture(GL_TEXTURE_2D, grid_tex_);
+    gl::BindVertexArray(vao_);
+    gl::DrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_INT, nullptr);
+    gl::BindVertexArray(0);
+    gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);   // сброс для следующей геометрии
+}
+
+void SceneRender::draw(const glm::mat4& hero_matrix, const Zone* zone) {
     // Фон = цвет тумана: сцена растворяется в «выжженный лес» бесшовно.
     gl::ClearColor(kFogColor.x, kFogColor.y, kFogColor.z, 1.0f);
     gl::Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -443,42 +563,46 @@ void SceneRender::draw(const glm::mat4& model_matrix) {
     gl::BindTexture(GL_TEXTURE_2D, grid_tex_);
 
     gl::Uniform3f(u_camera_pos_, camera_.eye().x, camera_.eye().y, camera_.eye().z);
-    // Центр тумана — куда смотрит камера (горизонтальная дистанция от него).
     const glm::vec3& tgt = camera_.target();
     gl::Uniform3f(u_fog_center_, tgt.x, tgt.y, tgt.z);
 
     // Земля: identity-модель. GLM столбцовый: MVP = proj * view * model.
-    // (Обратный порядок — proj применяется к сырой позиции первой — клипает
-    // всю сцену; поймано на первом же кубе, как план и предсказывал.)
     const glm::mat4 identity(1.0f);
-    const glm::mat4 vp_mvp = camera_.projection() * camera_.view() * identity;
-    gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(vp_mvp));
+    const glm::mat4 ground_mvp = camera_.projection() * camera_.view() * identity;
+    gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(ground_mvp));
     gl::UniformMatrix4fv(u_model_, 1, GL_FALSE, glm::value_ptr(identity));
     draw_ground();
 
-    // Куб по модельной матрице: MVP-порядок (model * view * proj) проверяется
-    // на подвижном объекте. Позицию передаёт App из физики (b3Body_GetPosition).
-    draw_box(model_matrix);
+    // Дома (этап 3) до пропов: пропы могут стоять вплотную к стенам.
+    // 3.2.2: кит-модули GLB (draw_house_kit) ЗАМЕНЯЮТ процедурные боксы
+    // draw_zone_houses; боксы — фолбэк, если мешы кита не грузятся.
+    if (zone != nullptr) {
+        const bool kit_ok = zone->houses().empty() ||
+            zone->houses()[0].kit_props.empty() ||
+            kit_model("bld_wall_plain") != nullptr;
+        if (kit_ok) {
+            for (const ZoneHouse& house : zone->houses()) {
+                if (!house.kit_props.empty()) {
+                    draw_house_kit(house);
+                } else {
+                    for (const ZoneWall& wall : house.walls) {
+                        draw_wall_box(wall, house.wall_color, house.roof_color);
+                    }
+                }
+            }
+        } else {
+            draw_zone_houses(*zone);
+        }
+    }
 
-    // Этап 2: реальные пропы поверх земли (куб — «герой», рисуем после).
+    // Пропы/лут зоны, затем герой (рисуем после — поверх в depth-порядке).
     draw_props();
+
+    // Герой: ржаво-каменный тинт (наследие куба этапа 1).
+    draw_box_tinted(hero_matrix, glm::vec3(1.6f, 0.9f, 0.6f));
 
     gl::BindTexture(GL_TEXTURE_2D, 0);
     gl::UseProgram(0);
-}
-
-void SceneRender::draw_box(const glm::mat4& model) {
-    // GLM столбцовый: MVP = proj * view * model (контрольная точка этапа 1).
-    const glm::mat4 mvp = camera_.projection() * camera_.view() * model;
-    gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
-    gl::UniformMatrix4fv(u_model_, 1, GL_FALSE, glm::value_ptr(model));
-    // Куб «герой» тонируем: ржаво-каменный, отличим от земли даже без
-    // контраста нормалей (поймано приёмкой: одинаковый shade с землёй).
-    gl::Uniform3f(u_tint_, 1.6f, 0.9f, 0.6f);
-    gl::BindVertexArray(vao_);
-    gl::DrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_INT, nullptr);
-    gl::BindVertexArray(0);
-    gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);   // сброс для следующей геометрии
 }
 
 }  // namespace unav

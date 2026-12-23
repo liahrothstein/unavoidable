@@ -63,7 +63,13 @@ def build_glb(broken: bool) -> bytes:
         "asset": {"version": "2.0", "generator": "unavoidable fixture maker"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
-        "nodes": [{"mesh": 0, "name": "triangle"}],
+        # Нода с ротацией +90° вокруг X — как реальный Blender-экспорт
+        # конвейера (все 75 моделей несут этот кватернион: Y-up-конверсия).
+        # Треугольник из XY-плоскости встаёт вертикально: тестируем,
+        # что лоадер применяет трансформ ноды к вершинам/нормалям.
+        "nodes": [{"mesh": 0, "name": "triangle",
+                   "rotation": [0.7071067811865476, 0.0, 0.0,
+                                0.7071067811865476]}],
         "meshes": [{
             "name": "triangle_mesh",
             "primitives": [{

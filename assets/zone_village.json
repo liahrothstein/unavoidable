@@ -1,0 +1,587 @@
+{
+ "name": "village",
+ "ground": {
+  "half": 30
+ },
+ "spawns": [
+  {
+   "name": "player",
+   "pos": [
+    0.0,
+    4.0,
+    0.0
+   ]
+  },
+  {
+   "name": "inside_hut",
+   "pos": [
+    -9.0,
+    1.2,
+    -7.0
+   ]
+  },
+  {
+   "name": "skeleton_melee",
+   "pos": [
+    -12.0,
+    0.0,
+    -10.0
+   ]
+  },
+  {
+   "name": "skeleton_ranged",
+   "pos": [
+    14.0,
+    0.0,
+    8.0
+   ]
+  }
+ ],
+ "houses": [
+  {
+   "name": "hut_west",
+   "pos": [
+    -9.0,
+    0.0,
+    -7.0
+   ],
+   "yaw": 0.0,
+   "half": [
+    3.98,
+    3.98
+   ],
+   "height": 2.88,
+   "door": "S",
+   "wall_color": [
+    1.55,
+    1.35,
+    1.1
+   ],
+   "roof_color": [
+    0.85,
+    0.55,
+    0.38
+   ],
+   "kit": {
+    "nx": 2,
+    "nz": 2,
+    "scale": 2.0
+   }
+  },
+  {
+   "name": "hall_east",
+   "pos": [
+    10.5,
+    0.0,
+    6.5
+   ],
+   "yaw": 30.0,
+   "half": [
+    5.97,
+    3.98
+   ],
+   "height": 2.88,
+   "door": "W",
+   "wall_color": [
+    1.55,
+    1.3,
+    1.05
+   ],
+   "roof_color": [
+    0.85,
+    0.52,
+    0.36
+   ],
+   "kit": {
+    "nx": 3,
+    "nz": 2,
+    "scale": 2.0
+   }
+  }
+ ],
+ "props": [
+  {
+   "prefab": "boulder01",
+   "pos": [
+    -5.0,
+    0.0,
+    -4.0
+   ],
+   "yaw": 25.0
+  },
+  {
+   "prefab": "boulder02",
+   "pos": [
+    18.5,
+    0.0,
+    -14.0
+   ],
+   "yaw": 140.0
+  },
+  {
+   "prefab": "boulder03",
+   "pos": [
+    -21.0,
+    0.0,
+    12.0
+   ],
+   "yaw": 80.0
+  },
+  {
+   "prefab": "boulder01",
+   "pos": [
+    7.5,
+    0.0,
+    17.0
+   ],
+   "yaw": 300.0
+  },
+  {
+   "prefab": "crag01",
+   "pos": [
+    -17.5,
+    0.0,
+    -18.0
+   ],
+   "yaw": 15.0
+  },
+  {
+   "prefab": "crag01",
+   "pos": [
+    22.0,
+    0.0,
+    2.0
+   ],
+   "yaw": 205.0
+  },
+  {
+   "prefab": "crag01",
+   "pos": [
+    -2.5,
+    0.0,
+    -22.0
+   ],
+   "yaw": 95.0
+  },
+  {
+   "prefab": "stump01",
+   "pos": [
+    -13.0,
+    0.0,
+    16.5
+   ],
+   "yaw": 40.0
+  },
+  {
+   "prefab": "stump02",
+   "pos": [
+    3.0,
+    0.0,
+    13.0
+   ],
+   "yaw": 200.0
+  },
+  {
+   "prefab": "stump03",
+   "pos": [
+    16.0,
+    0.0,
+    16.0
+   ],
+   "yaw": 10.0
+  },
+  {
+   "prefab": "driftwood01",
+   "pos": [
+    -15.0,
+    0.0,
+    5.0
+   ],
+   "yaw": 120.0
+  },
+  {
+   "prefab": "roots01",
+   "pos": [
+    12.0,
+    0.0,
+    -12.5
+   ],
+   "yaw": 330.0
+  },
+  {
+   "prefab": "log01",
+   "pos": [
+    -6.5,
+    0.0,
+    9.5
+   ],
+   "yaw": 65.0
+  },
+  {
+   "prefab": "grass_tuft01",
+   "pos": [
+    -3.0,
+    0.0,
+    3.0
+   ],
+   "yaw": 0.0
+  },
+  {
+   "prefab": "grass_tuft01",
+   "pos": [
+    4.0,
+    0.0,
+    -7.5
+   ],
+   "yaw": 90.0
+  },
+  {
+   "prefab": "pebbles01",
+   "pos": [
+    -10.5,
+    0.0,
+    2.0
+   ],
+   "yaw": 45.0
+  },
+  {
+   "prefab": "mushroom01",
+   "pos": [
+    -12.0,
+    0.0,
+    -14.5
+   ],
+   "yaw": 20.0
+  },
+  {
+   "prefab": "mushroom02",
+   "pos": [
+    8.5,
+    0.0,
+    11.5
+   ],
+   "yaw": 160.0
+  },
+  {
+   "prefab": "flatrock01",
+   "pos": [
+    5.5,
+    0.0,
+    5.0
+   ],
+   "yaw": 75.0
+  },
+  {
+   "prefab": "tombstone01",
+   "pos": [
+    -18.0,
+    0.0,
+    -6.0
+   ],
+   "yaw": 15.0
+  },
+  {
+   "prefab": "tombstone02",
+   "pos": [
+    -19.5,
+    0.0,
+    -3.5
+   ],
+   "yaw": -10.0
+  },
+  {
+   "prefab": "tombstone03",
+   "pos": [
+    -16.5,
+    0.0,
+    -1.0
+   ],
+   "yaw": 30.0
+  },
+  {
+   "prefab": "coffin01",
+   "pos": [
+    -20.0,
+    0.0,
+    -12.0
+   ],
+   "yaw": 100.0
+  },
+  {
+   "prefab": "memorial01",
+   "pos": [
+    6.0,
+    0.0,
+    4.0
+   ],
+   "yaw": 200.0
+  },
+  {
+   "prefab": "animal_skull01",
+   "pos": [
+    -1.0,
+    0.0,
+    6.5
+   ],
+   "yaw": 65.0
+  },
+  {
+   "prefab": "well_stone",
+   "pos": [
+    1.5,
+    0.0,
+    0.5
+   ],
+   "yaw": 15.0,
+   "scale": 1.0
+  },
+  {
+   "prefab": "campfire_off",
+   "pos": [
+    -13.0,
+    0.0,
+    -3.0
+   ],
+   "yaw": 0.0,
+   "scale": 1.0
+  },
+  {
+   "prefab": "torch_lit",
+   "pos": [
+    9.0,
+    0.0,
+    12.2
+   ],
+   "yaw": 0.0,
+   "scale": 0.9
+  },
+  {
+   "prefab": "torch_lit",
+   "pos": [
+    12.0,
+    0.0,
+    12.2
+   ],
+   "yaw": 0.0,
+   "scale": 0.9
+  },
+  {
+   "prefab": "fence_post",
+   "pos": [
+    -16.0,
+    0.0,
+    1.0
+   ],
+   "yaw": 0.0,
+   "scale": 0.8
+  },
+  {
+   "prefab": "fence_rail",
+   "pos": [
+    -14.0,
+    0.0,
+    1.0
+   ],
+   "yaw": 0.0,
+   "scale": 1.0
+  },
+  {
+   "prefab": "fence_post",
+   "pos": [
+    -12.0,
+    0.0,
+    1.0
+   ],
+   "yaw": 0.0,
+   "scale": 0.8
+  },
+  {
+   "prefab": "fence_rail",
+   "pos": [
+    -10.0,
+    0.0,
+    1.0
+   ],
+   "yaw": 0.0,
+   "scale": 1.0
+  },
+  {
+   "prefab": "fence_post",
+   "pos": [
+    -8.0,
+    0.0,
+    1.0
+   ],
+   "yaw": 0.0,
+   "scale": 0.8
+  },
+  {
+   "prefab": "barrel",
+   "pos": [
+    15.5,
+    0.0,
+    10.0
+   ],
+   "yaw": 20.0,
+   "scale": 0.9
+  },
+  {
+   "prefab": "crate",
+   "pos": [
+    14.5,
+    0.0,
+    11.0
+   ],
+   "yaw": -10.0,
+   "scale": 0.8
+  },
+  {
+   "prefab": "dead_tree_tall",
+   "pos": [
+    -22.0,
+    0.0,
+    -14.0
+   ],
+   "yaw": 0.0,
+   "scale": 1.5
+  },
+  {
+   "prefab": "dead_tree_tall",
+   "pos": [
+    19.0,
+    0.0,
+    -18.0
+   ],
+   "yaw": 40.0,
+   "scale": 1.5
+  },
+  {
+   "prefab": "dead_tree_short",
+   "pos": [
+    -24.0,
+    0.0,
+    6.0
+   ],
+   "yaw": 0.0,
+   "scale": 1.2
+  },
+  {
+   "prefab": "dead_tree_short",
+   "pos": [
+    8.0,
+    0.0,
+    -24.0
+   ],
+   "yaw": 70.0,
+   "scale": 1.2
+  },
+  {
+   "prefab": "pine_dead",
+   "pos": [
+    -18.0,
+    0.0,
+    20.0
+   ],
+   "yaw": 0.0,
+   "scale": 1.6
+  },
+  {
+   "prefab": "pine_dead",
+   "pos": [
+    22.0,
+    0.0,
+    15.0
+   ],
+   "yaw": 25.0,
+   "scale": 1.6
+  },
+  {
+   "prefab": "pine_dead",
+   "pos": [
+    26.0,
+    0.0,
+    -8.0
+   ],
+   "yaw": -15.0,
+   "scale": 1.6
+  },
+  {
+   "prefab": "path_marker",
+   "pos": [
+    27.5,
+    0.0,
+    4.0
+   ],
+   "yaw": 90.0,
+   "scale": 1.0
+  },
+  {
+   "prefab": "bed_simple",
+   "pos": [
+    -11.2,
+    0.0,
+    -8.8
+   ],
+   "yaw": 0.0,
+   "scale": 1.6
+  },
+  {
+   "prefab": "bed_rolls",
+   "pos": [
+    -6.8,
+    0.0,
+    -8.9
+   ],
+   "yaw": 180.0,
+   "scale": 1.4
+  },
+  {
+   "prefab": "bed_simple",
+   "pos": [
+    8.6,
+    0.0,
+    5.0
+   ],
+   "yaw": 90.0,
+   "scale": 1.6
+  }
+ ],
+ "loot": [
+  {
+   "prefab": "orn_chest01",
+   "pos": [
+    9.0,
+    0.0,
+    -8.0
+   ],
+   "yaw": 30.0
+  },
+  {
+   "prefab": "orn_chest01",
+   "pos": [
+    -8.0,
+    0.0,
+    12.0
+   ],
+   "yaw": 170.0
+  },
+  {
+   "prefab": "rit_talisman01",
+   "pos": [
+    12.0,
+    0.0,
+    7.5
+   ],
+   "yaw": 0.0
+  },
+  {
+   "prefab": "nec_heartjar01",
+   "pos": [
+    -15.5,
+    0.0,
+    10.5
+   ],
+   "yaw": 15.0
+  }
+ ]
+}

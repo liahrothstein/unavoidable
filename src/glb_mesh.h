@@ -8,11 +8,12 @@
 //    и кэш по имени файла. Атрибут-лейаут тот же, что у куба/земли
 //    этапа 1 (stride 32 байта) — lit-шейдер SceneRender рисует без правок.
 //
-// Ассеты конвейера asset-forge: 1 нода (scale=1, без трансформации),
+// Ассеты конвейера asset-forge: 1 нода с TRS-трансформом (Blender I/O
+// печёт Y-up-конверсию: rotation +90°X — «лежащие» модели ревью этапа 3),
 // 1 меш, 1 primitive, POSITION+NORMAL+TEXCOORD_0, embedded PNG,
-// baseColorFactor = 1 (проверено аудитом этапа 0.5). Код написан под
-// эти гарантии, но не падает, если их нет: недостающие нормали/UV
-// генерируются заглушками с предупреждением.
+// baseColorFactor = 1. parse_glb применяет трансформ ноды: на выходе
+// всегда Y-up world-space вершины и габариты. Не падает, если чего-то
+// нет: недостающие нормали/UV генерируются заглушками с предупреждением.
 
 #include <cstddef>
 #include <cstdint>
@@ -83,6 +84,13 @@ class MeshPool {
 public:
     // nullptr: модель не найдена/не разобралась (сообщение в stderr).
     const GlbModel* load(const std::filesystem::path& path);
+
+    // По имени префаба ("boulder01") в <assets_root>/models/<name>.glb —
+    // путь кэшируется по полному пути, так что это тот же кэш (этап 3:
+    // зона ссылается на префабы по имени). nullptr — не загрузился.
+    const GlbModel* load_prefab(const std::filesystem::path& assets_root,
+                                const std::string& name);
+
     void shutdown();
 
 private:

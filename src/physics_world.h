@@ -27,6 +27,11 @@ public:
     b3BodyId create_static_box(float cx, float cy, float cz,
                                float hx, float hy, float hz);
 
+    // Статичный бокс с поворотом вокруг Y (стены повёрнутых домов, этап 3).
+    // half — полуразмеры в ЛОКАЛЬНЫХ осях тела (поворот применяется к хуллу).
+    b3BodyId create_static_box_rot(float cx, float cy, float cz,
+                                   float hx, float hy, float hz, float yaw_deg);
+
     // Динамический куб для smoke-теста (полуразмер h, плотность 1).
     b3BodyId create_dynamic_cube(float cx, float cy, float cz, float h);
 
