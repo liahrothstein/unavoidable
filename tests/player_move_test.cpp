@@ -5,6 +5,10 @@
 //   1) camera-relative WASD: базис камеры повёрнут (fwd ≠ −Z) — W уводит
 //      вдоль fwd, D — вдоль right; мировые оси больше не при делах;
 //   2) спринт быстрее ходьбы (дистанция за 1 с больше на ≥30%);
+//   2a) стамина (этап 4): 6 с беспрерывного спринта → скорость падает
+//       к ходьбе (бак 100, дрён 20/с); 6 с покоя → спринт снова
+//       работает (гистерезис 10/25 не мигает); присед без движения
+//       восстанавливает стамину;
 //   3) присед: рост падает 1.7 → 1.1 м, скорость ниже ходьбы; под низким
 //      потолком встать нельзя, при отступе — встаёт (can_stand через
 //      overlap); без потолка — встаёт сразу;
@@ -47,7 +51,7 @@ void run(unav::Player& player, unav::PhysicsWorld& world,
          double* out_dist = nullptr) {
     const double start_z = player.render_position().z;
     for (int step = 0; step < num_steps; ++step) {
-        player.fixed_update(in, world, kCamFwd, kCamRight, kDt);
+        player.fixed_update(in, world, kCamFwd, kCamRight, kCamFwd, kDt);
         world.step(kDt, kSubSteps);
         for (std::size_t a = 0; a < static_cast<std::size_t>(unav::Action::Count); ++a) {
             in.pressed[a] = false;   // фронты живут один шаг, как end_frame
@@ -95,6 +99,17 @@ int main() {
         std::fprintf(stderr, "player_move_test: FAIL (not grounded after spawn)\n");
         return 1;
     }
+
+    // Плита низкого потолка (для 3d): ставится СРАЗУ после осадки —
+    // позиция игрока в этот момент фиксирована (спавн-центр + осадка
+    // на месте). С 4.2.2 спринт после середины снова доступен, и
+    // накопленный пробег тестов 4a-4c увёл бы игрока далеко от точки,
+    // где старый код ставил плиту «в 3 м вправо» — плита оказывалась
+    // не на пути, присед-проход ломался. В 3d игрок телепортом
+    // возвращается к плите (как тест стены к краю пола).
+    const glm::vec3 settle_pos = player.render_position();
+    const glm::vec3 slab_c = settle_pos + kCamRight * 3.0f;
+    world.create_static_box(slab_c.x, 1.4f + 0.25f, slab_c.z, 2.0f, 0.25f, 2.0f);
 
     // 0) Покой: без ввода игрок стоит (пол не утаскивает).
     run(player, world, idle, 60);
@@ -163,6 +178,198 @@ int main() {
         return 1;
     }
 
+    // 4a) Стамина (этап 4.2): 6 с беспрерывного спринта высаживает бак
+    // В НОЛЬ (дрейн 20/с × 5 с = 100), латчится exhausted, скорость
+    // падает к ходьбе. Шапка дистанции: 5 с бега + 1 с ходьбы + разгон.
+    {
+        const float walk_speed = player.tuning().walk_speed;
+        const float sprint_speed = player.tuning().sprint_speed;
+        const glm::vec3 drain_before = player.render_position();
+        run(player, world, sprint, 360);   // 6 с при 60 Гц
+        const float dist6 = glm::length(player.render_position() - drain_before);
+        const float cap = 5.0f * sprint_speed + walk_speed + 2.0f;
+        std::printf("stamina-drain: %.3f m in 6s (cap %.2f, walk-only %.2f, "
+                    "stamina %.1f)\n",
+                    dist6, cap, 6.0f * walk_speed, player.stamina());
+        if (dist6 > cap) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (stamina never drains: %.3f > %.2f)\n",
+                         dist6, cap);
+            return 1;
+        }
+        // Бак высажен до нуля + флаг exhausted: 6-я секунда — медленный
+        // реген 5/с ⇒ стамина ~5, не «в любой точке цикла», как было
+        // с гистерезисом (тогда 4a не проверял флаг вовсе).
+        if (player.stamina() > 10.0f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (stamina not drained to ~0: %.1f)\n",
+                         player.stamina());
+            return 1;
+        }
+        if (!player.exhausted()) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (exhausted not latched at 0)\n");
+            return 1;
+        }
+    }
+
+    // 4b) Выдохся → медленный реген: 2 с покоя дают ~10 стамины
+    // (5/с exhausted-реген, НЕ 15/с обычного). Проверяем фактом:
+    // после 2 с стамина < 25 — обычный реген дал бы 30.
+    {
+        const float before_rest = player.stamina();
+        run(player, world, idle, 120);   // 2 с покоя
+        const float gained = player.stamina() - before_rest;
+        std::printf("stamina-exhausted-regen: +%.1f in 2s idle "
+                    "(expect ~10 slow, not ~30 normal)\n",
+                    gained);
+        if (gained > 15.0f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (exhausted regen too fast: "
+                         "+%.1f > 15)\n",
+                         gained);
+            return 1;
+        }
+        if (!player.exhausted()) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (exhausted cleared before mid)\n");
+            return 1;
+        }
+    }
+
+    // 4b2) Кейс юзера (4.2.2): «красная до примерно середины, потом
+    // опять жёлтая и можно бегать снова». Красная фаза живёт ДО
+    // stamina_resume (50%): дозреваем покоем до снятия флага, стамина
+    // обязана быть ~50 (не «в любой точке»), и СРАЗУ после снятия
+    // зажатый Shift+W = СПРИНТ (дистанция спринтовая, стамина дрейнит).
+    {
+        // Медленный реген 5/с: ~16 → 50 ≈ 7 с, идём шагами до снятия.
+        int mid_steps = 0;
+        while (player.exhausted() && mid_steps < 600) {
+            run(player, world, idle, 60);   // по 1 с
+            mid_steps += 60;
+        }
+        const float mid = player.stamina();
+        const float mid01 = mid / player.tuning().stamina_max;
+        std::printf("stamina-mid-cross: %.1f (%.0f%% of max) after %d idle "
+                    "steps, exhausted=%d\n",
+                    mid, mid01 * 100.0f, mid_steps, player.exhausted() ? 1 : 0);
+        if (player.exhausted()) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (red phase never ends at mid)\n");
+            return 1;
+        }
+        // Снятие ровно на середине: 45..55% — не раньше и не «у полного».
+        if (mid01 < 0.45f || mid01 > 0.55f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (cleared at %.0f%%, not ~50)\n",
+                         mid01 * 100.0f);
+            return 1;
+        }
+        // Сразу с середины: Shift+W 1 с = СПРИНТ (не ходьба).
+        const glm::vec3 mid_before = player.render_position();
+        run(player, world, sprint, 60);
+        const float mid_dist =
+            glm::length(player.render_position() - mid_before);
+        const float walk1 = player.tuning().walk_speed;
+        const float sprint1 = player.tuning().sprint_speed;
+        std::printf("stamina-mid-sprint: %.3f m in 1s (walk %.2f, sprint %.2f, "
+                    "stamina %.1f -> %.1f)\n",
+                    mid_dist, walk1, sprint1,
+                    mid, player.stamina());
+        // Спринт: ближе к спринтовой, чем к ходьбе.
+        if (mid_dist <= (walk1 + sprint1) * 0.5f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (still walking after mid-clear: "
+                         "%.3f m)\n",
+                         mid_dist);
+            return 1;
+        }
+        // Дрейн пошёл: с ~50 за 1 с −20 ⇒ ~30 (реген не мог дать падение).
+        if (player.stamina() > mid - 10.0f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (no sprint drain from mid: "
+                         "%.1f -> %.1f)\n",
+                         mid, player.stamina());
+            return 1;
+        }
+    }
+
+    // 4c) Второй цикл честен: с ~30 (после спринта 4b2) добираем покоем
+    // до ПОЛНОГО бака (после середины — обычный 15/с), флаг не стоит;
+    // 3 с спринта из полного бака — спринтовая дистанция.
+    {
+        int full_steps = 0;
+        while (player.stamina() < player.tuning().stamina_max - 0.5f
+               && full_steps < 1200) {
+            run(player, world, idle, 60);
+            full_steps += 60;
+        }
+        std::printf("stamina-full-recover: %.1f after %d idle steps "
+                    "(exhausted=%d)\n",
+                    player.stamina(), full_steps, player.exhausted() ? 1 : 0);
+        if (player.exhausted()
+            || player.stamina() < player.tuning().stamina_max - 0.5f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (never reaches full tank)\n");
+            return 1;
+        }
+        const glm::vec3 hy_before = player.render_position();
+        run(player, world, sprint, 180);   // 3 с Shift+W из полного бака
+        const float hy_dist = glm::length(player.render_position() - hy_before);
+        std::printf("stamina-recovered-sprint: 3s sprint: %.3f m "
+                    "(stamina now %.1f)\n",
+                    hy_dist, player.stamina());
+        if (hy_dist < 3.0f * player.tuning().walk_speed) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (sprint not re-enabled: %.3f m)\n",
+                         hy_dist);
+            return 1;
+        }
+    }
+
+    // 4d) Частичная трата → ОБЫЧНЫЙ реген (юкзер: «если не до конца —
+    // такая, какая сейчас»): после 3-секундного спринта 4c бак ~40;
+    // 1 с покоя возвращает +15 (не +5). Exhausted-флаг не ставился.
+    {
+        // Спринт 3 с из полного бака: −60 ⇒ ~40, exhausted = false.
+        if (player.exhausted()) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (unexpected exhausted after "
+                         "partial sprint)\n");
+            return 1;
+        }
+        const float before_rest = player.stamina();
+        run(player, world, idle, 60);   // 1 с покоя
+        const float gained = player.stamina() - before_rest;
+        std::printf("stamina-normal-regen: +%.1f in 1s idle "
+                    "(expect ~15, not ~5)\n",
+                    gained);
+        if (gained < 10.0f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (normal regen too slow: "
+                         "+%.1f < 10)\n",
+                         gained);
+            return 1;
+        }
+    }
+
+    // 4e) Присед-стелс отдыхает: 4 с Ctrl-приседа (стоя на месте) —
+    // стамина растёт (реген покоя).
+    {
+        const float before_rest = player.stamina();
+        InputState sit_rest{};
+        sit_rest.held[act(unav::Action::Crouch)] = true;
+        run(player, world, sit_rest, 240);
+        std::printf("stamina-crouch-rest: %.1f -> %.1f\n",
+                    before_rest, player.stamina());
+        if (player.stamina() <= before_rest) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (crouch does not rest)\n");
+            return 1;
+        }
+    }
+
     // 3) Присед — hold: Ctrl удерживается = сидим (первый шаг сажает).
     InputState crouch{};
     crouch.held[act(unav::Action::Crouch)] = true;
@@ -209,18 +416,21 @@ int main() {
         return 1;
     }
 
-    // 3d) Низкий потолок НА ПУТИ игрока: плита (низ на 1.4 м) в 3 м вправо —
-    // присед (рост 1.1) проходит под ней, стоя (1.7) — нет. Отпустили Ctrl
-    // под плитой — сидим дальше (can_stand = false); отошли вбок без Ctrl —
-    // встали автоматически (can_stand ретраится каждый шаг). Плита ставится
-    // на пути, а не над головой стоящего: иначе Box3D вытолкнет тело из
-    // начального пересечения непредсказуемым образом.
+    // 3d) Низкий потолок (плита поставлена после осадки, см. выше):
+    // присед (рост 1.1) проходит под ней, стоя (1.7) — нет. Отпустили
+    // Ctrl под плитой — сидим дальше (can_stand = false); отошли вбок
+    // без Ctrl — встали автоматически (can_stand ретраится каждый шаг).
+    // Плита ставилась на пути, а не над головой стоящего: иначе Box3D
+    // вытолкнет тело из начального пересечения непредсказуемым образом.
     {
-        const glm::vec3 pos = player.render_position();
-        const glm::vec3 slab_c = pos + kCamRight * 3.0f;
-        world.create_static_box(slab_c.x, 1.4f + 0.25f, slab_c.z, 2.0f, 0.25f, 2.0f);
-
-        // Сесть и дойти до плиты присед-шагом (~1.5 с × 2.2 м/с ≈ 3.3 м).
+        // Телепорт к плите (как тест стены к краю): пробег 4a-4c
+        // сместил игрока, а плита стоит у спавн-точки. Встаём в 3 м
+        // слева от плиты, идём вправо присед-шагом под неё.
+        b3Body_SetTransform(player.body(),
+                            b3Pos{slab_c.x - kCamRight.x * 3.0f,
+                                  player.render_position().y,
+                                  slab_c.z - kCamRight.z * 3.0f},
+                            b3Quat_identity);
         InputState sit{};
         sit.held[act(unav::Action::Crouch)] = true;
         sit.held[act(unav::Action::MoveRight)] = true;

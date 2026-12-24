@@ -48,26 +48,23 @@ void build_zone_blockers(const Zone& zone, PhysicsWorld& world,
                          const PropCollider* (*bounds_of)(void* ctx,
                                                           const std::string& prefab),
                          void* ctx) {
-    // Пропы-блокеры: бокс по AABB GLB. AABB — из bounds документа,
-    // умноженного на per-instance scale (gdd2 §2.4; кит зданий
-    // конвейер печатает в 2-кубе — в метры его ведёт zone JSON).
-    // Мелкий декор (max-габарит < 1 м в МИРЕ) пропускаем.
+    // Пропы-блокеры: бокс по AABB GLB. AABB — из bounds документа:
+    // габариты модели конвейера = её мировые размеры (нода scale=1,
+    // аудит этапа 0.5). Мелкий декор (max-габарит < 1 м) пропускаем.
     for (const ZoneProp& prop : zone.props()) {
         const PropCollider* col = bounds_of(ctx, prop.prefab);
         if (col == nullptr) {
             continue;   // ассета нет — нечего и блокировать
         }
-        const glm::vec3 size =
-            (col->bounds_max - col->bounds_min) * prop.scale;
+        const glm::vec3 size = col->bounds_max - col->bounds_min;
         const float max_dim = std::max(std::max(size.x, size.y), size.z);
         if (max_dim < kBlockerMinSize) {
             continue;   // мелкий декор: перешагивается, без хулла
         }
         // Хулл по габариту, центр — на высоте центра AABB (модель стоит
-        // на полу через y_offset; в физике ставим так же — с scale).
+        // на полу через y_offset; в физике ставим так же).
         const float cx = prop.pos.x;
-        const float cy = prop.pos.y +
-            (col->bounds_min.y + col->bounds_max.y) * prop.scale / 2.0f;
+        const float cy = prop.pos.y + (col->bounds_min.y + col->bounds_max.y) / 2.0f;
         const float cz = prop.pos.z;
         world.create_static_box_rot(cx, cy, cz,
                                     size.x / 2.0f, size.y / 2.0f, size.z / 2.0f,

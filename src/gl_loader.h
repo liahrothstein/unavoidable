@@ -65,6 +65,8 @@ extern PFNGLPIXELSTOREIPROC PixelStorei;
 // Этап 1: uniform'ы, текстуры, depth-тест, матрицы в шейдер.
 extern PFNGLGETUNIFORMLOCATIONPROC GetUniformLocation;
 extern PFNGLUNIFORMMATRIX4FVPROC UniformMatrix4fv;
+// Этап 4: HUD-полоска — mat3x2 модели NDC-квада (без proj*view).
+extern PFNGLUNIFORMMATRIX3X2FVPROC UniformMatrix3x2fv;
 extern PFNGLUNIFORM3FPROC Uniform3f;
 extern PFNGLUNIFORM1FPROC Uniform1f;
 extern PFNGLUNIFORM1IPROC Uniform1i;

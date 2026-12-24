@@ -20,6 +20,7 @@ Input::Input() {
     bind(SDLK_E, Action::Interact);
     bind(SDLK_I, Action::Inventory);
     bind(SDLK_M, Action::Map);
+    bind(SDLK_R, Action::RespawnDummies);   // debug этапа 5: хилка манекеней
     bind_mouse(SDL_BUTTON_LEFT, Action::AttackLight);
     bind_mouse(SDL_BUTTON_RIGHT, Action::AttackHeavy);
 }

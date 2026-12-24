@@ -109,6 +109,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/third_party/SDL ${CMAKE_BINARY_DIR}
 add_library(unavoidable_core STATIC
     src/app.cpp
     src/camera.cpp
+    src/combat.cpp
     src/glb_mesh.cpp
     src/gl_loader.cpp
     src/input.cpp
@@ -203,6 +204,18 @@ if(MSVC)
 endif()
 add_test(NAME zone_test COMMAND zone_test
          ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
+# ── Stage-5 combat test: attack state machine + strike/damage/kick ─────────
+# Закрепляет механику удара: замах/откат блокируют повтор, стамина
+# платится за попытку (промах тоже), страйк в фазе Windup→Recovery
+# разрешается сферой по НАПРАВЛЕНИЮ ПРИЦЕЛА (не wishdir), манекен
+# получает урон и импульс отброса, тяжелый бьёт сильнее лёгкого.
+add_executable(combat_test tests/combat_test.cpp)
+target_link_libraries(combat_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(combat_test PRIVATE /utf-8)
+endif()
+add_test(NAME combat_test COMMAND combat_test)
 
 # ── CI-friendly convenience: ctest summary ────────────────────────────────
 set(CTEST_OUTPUT_ON_FAILURE ON CACHE BOOL "" FORCE)

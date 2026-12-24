@@ -124,6 +124,26 @@ bool App::init() {
         return false;
     }
 
+    // Манекени (этап 5): скелеты-манекены из ассетов (5.1: вместо
+    // боксов — юзер «нету манекенов» + просил скелетов). Два — по
+    // бокам от спавна. Спавн над полом (y=4): осадка честной физикой.
+    {
+        const glm::vec3 right = scene_.camera().right_xz();
+        const bool okA = dummies_[0].init(physics_, spawn + right * 2.5f + glm::vec3(0.0f, 4.0f, 0.0f));
+        const bool okB = dummies_[1].init(physics_, spawn - right * 2.5f + glm::vec3(0.0f, 4.0f, 0.0f));
+        if (!okA || !okB) {
+            std::fprintf(stderr, "unavoidable: dummy creation failed\n");
+            return false;
+        }
+        // GLB-модель скелета: один MeshPool на процесс (кэш по имени).
+        skel_model_ = scene_.mesh_pool().load_prefab(assets_root_, "enemy_skel_melee");
+        if (skel_model_ == nullptr) {
+            std::fprintf(stderr,
+                         "unavoidable: warning: enemy_skel_melee.glb missing — "
+                         "skeletons will not render (bodies remain)\n");
+        }
+    }
+
     return true;
 }
 
@@ -142,6 +162,57 @@ const PropCollider* App::prop_bounds_of(void* ctx, const std::string& prefab) {
     col.bounds_min = model->bounds_min;
     col.bounds_max = model->bounds_max;
     return &col;
+}
+
+bool App::mouse_world_point(const InputState& in, glm::vec3* out) {
+    // Ортокамера: пиксель мыши → NDC → (proj*view)⁻¹ → точка на луче
+    // взгляда; пересечение с плоскостью пола y=0 даёт мировую точку.
+    // Порядок: clip → eye → world; масштаб w у ортокамеры 1, делить
+    // не на что — упрощаем без перспективного деления.
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window_, &w, &h);
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+    const glm::vec4 ndc(2.0f * in.mouse_x / static_cast<float>(w) - 1.0f,
+                        1.0f - 2.0f * in.mouse_y / static_cast<float>(h),
+                        -1.0f, 1.0f);   // z: ближняя плоскость NDC
+    const glm::mat4 inv_pv = glm::inverse(scene_.camera().projection()
+                                          * scene_.camera().view());
+    const glm::vec4 world4 = inv_pv * ndc;
+    const glm::vec3 pworld(world4.x, world4.y, world4.z);
+    const glm::vec3 dir = scene_.camera().target() - scene_.camera().eye();
+    if (std::fabs(dir.y) < 1e-4f) {
+        return false;   // взгляд горизонтален — пол не встретим
+    }
+    const float t = -pworld.y / dir.y;
+    if (t < 0.0f) {
+        return false;   // пол позади луча (ракурс сверху — не бывает)
+    }
+    *out = pworld + dir * t;
+    return true;
+}
+
+void App::apply_strike_to_dummies(const StrikeEvent& strike) {
+    // Событие удара: цели — тела из resolve_strike. Манекени ищутся
+    // по body id: линейный поиск по двум — честно и понятно.
+    // Деспауненные (умер) в хитбокс не попадают — тела в мире нет.
+    const glm::vec3 from = player_.render_position();
+    for (int i = 0; i < strike.count; ++i) {
+        for (CombatDummy& d : dummies_) {
+            if (B3_ID_EQUALS(d.body(), strike.bodies[i])) {
+                // Отброс ДО урона: take_hit может деспаунить тело —
+                // импульс в уничтоженное иначе улетел бы в мусор слота.
+                glm::vec3 kick = d.render_position() - from;
+                kick.y = 0.0f;
+                if (glm::dot(kick, kick) > 1e-8f) {
+                    apply_kick(d.body(), glm::normalize(kick),
+                              strike.profile.kick_speed);
+                }
+                d.take_hit(physics_, strike.profile.damage);
+            }
+        }
+    }
 }
 
 void App::shutdown() {
@@ -184,11 +255,44 @@ void App::update(const InputState& in, float dt) {
         scene_.camera().zoom(in.wheel);
     }
 
+    // Этап 5: прицел — курсор в мировую точку на полу. Луч = цель − глаз
+    // (ортокамера: все точки экрана уходят параллельно взгляду).
+    glm::vec3 aim(0.0f, 0.0f, -1.0f);
+    {
+        glm::vec3 world;
+        if (mouse_world_point(in, &world)) {
+            aim = world - player_.render_position();
+            aim.y = 0.0f;   // бьём в плоскости пола, не «в копку»
+            if (glm::dot(aim, aim) < 1e-8f) {
+                aim = scene_.camera().forward_xz();   // курсор на игроке
+            } else {
+                aim = glm::normalize(aim);
+            }
+        }
+    }
+
     // Игрок: ввод → скорость (direct velocity). Базис камеры передаём
-    // явно — WASD интерпретируется относительно взгляда (этап 2.2).
+    // явно — WASD интерпретируется относительно взгляда (этап 2.2);
+    // aim — «куда бить» (этап 5).
     player_.fixed_update(in, physics_,
                          scene_.camera().forward_xz(),
-                         scene_.camera().right_xz(), dt);
+                         scene_.camera().right_xz(), aim, dt);
+
+    // Этап 5: событие удара этого шага → манекени (урон + отброс).
+    // Фронт-семантика: count > 0 только в шаг страйка.
+    if (player_.consume_strike().count > 0) {
+        apply_strike_to_dummies(player_.consume_strike());
+    }
+
+    // R — хилка манекеней: по-быстрому переиграть серию ударов
+    // (тренировка без перезапуска). R не в GDD-карте — добавили как
+    // debug-действие этапа 5 (см. input.cpp: RespawnDummies).
+    // 5.2: мёртвые деспаунены — respawn ПЕРЕСОЗДАЁТ тела на спавне.
+    if (in.pressed[static_cast<std::size_t>(Action::RespawnDummies)]) {
+        for (CombatDummy& d : dummies_) {
+            d.respawn(physics_);
+        }
+    }
 
     physics_.step(dt, kSubSteps);
 
@@ -223,7 +327,34 @@ void App::render() {
     glm::mat4 model = glm::translate(glm::mat4(1.0f), pos);
     model = glm::scale(model, half * 2.0f);
 
-    scene_.draw(model, zone_.get());
+    // Скелеты-манекены (5.1): сет в SceneRender ПЕРЕД draw() — рисуются
+    // внутри кадра после пропов (боксы до draw() глохли в glClear).
+    // Yaw — лицом к игроку: манекен «реагирует» на подход героя.
+    // 5.2: мёртвые НЕ РИСУЮТСЯ И НЕ ПОЛУЧАЮТ ПОЛОСКУ — деспаун из
+    // физики означает «тела нет»: ни меша, ни HP, ни тени удара.
+    {
+        SceneRender::Skeleton skels[kDummyCount];
+        float hp01[kDummyCount];
+        bool alive[kDummyCount];
+        int visible = 0;
+        for (int i = 0; i < kDummyCount; ++i) {
+            if (!dummies_[i].has_body()) {
+                continue;   // умер — исчез
+            }
+            skels[visible].model = skel_model_;
+            skels[visible].position = dummies_[i].render_position();
+            const glm::vec3 to_player = pos - skels[visible].position;
+            skels[visible].yaw = std::atan2(to_player.x, to_player.z);
+            hp01[visible] = dummies_[i].hp() / CombatDummy::kMaxHp;
+            alive[visible] = dummies_[i].alive();
+            ++visible;
+        }
+        scene_.set_skeletons(skels, hp01, alive, visible);
+    }
+
+    // HUD-полоска стамины (этап 4): доля бака + флаг гистерезиса.
+    const float stamina01 = player_.stamina() / player_.tuning().stamina_max;
+    scene_.draw(model, zone_.get(), stamina01, player_.exhausted());
     SDL_GL_SwapWindow(window_);
 }
 
@@ -257,10 +388,21 @@ void App::loop() {
         const double inst_fps = frame_time > 0.0 ? 1.0 / frame_time : 0.0;
         stats_.fps = stats_.fps == 0.0 ? inst_fps : 0.95 * stats_.fps + 0.05 * inst_fps;
         if (stats_.frame % 60 == 0) {
+            // Стамина в заголовке — дублирует полоску HUD цифрой:
+            // «st 84» / «st 7!»: восклицание = красная фаза (бак был
+            // в ноль, медленный реген до середины шкалы).
+            char stamina_label[16];
+            std::snprintf(stamina_label, sizeof(stamina_label), "st %.0f%s",
+                          player_.stamina(),
+                          player_.exhausted() ? "!" : "");
+            // Маркер сборки в титуле: этап 5 — боёвка (ЛКМ/ПКМ удары
+            // по курсору, манекены, R — хилка).
+            // Фазы удара в титул не пишем — их видно движением/полоской.
             char title[96];
             std::snprintf(title, sizeof(title),
-                          "unavoidable — stage 3 | %.1f fps | zoom %.2f%s%s",
+                          "unavoidable — stage 5 | %.1f fps | zoom %.2f | %s%s%s",
                           stats_.fps, scene_.camera().zoom_level(),
+                          stamina_label,
                           player_.crouching() ? " | crouch" : "",
                           player_.grounded() ? " | ground" : "");
             SDL_SetWindowTitle(window_, title);
@@ -284,6 +426,8 @@ int App::run(int argc, char** argv) {
             spawn_name_ = argv[i] + 8;
         } else if (std::strncmp(argv[i], "--no-hide", 9) == 0) {
             no_hide_ = true;
+        } else if (std::strncmp(argv[i], "--kill-dummies", 14) == 0) {
+            kill_dummies_ = true;
         }
     }
     assets_root_ = find_assets_root(argc > 0 ? argv[0] : "");
@@ -292,7 +436,7 @@ int App::run(int argc, char** argv) {
         shutdown();
         return 1;
     }
-    std::printf("unavoidable: stage 3 running (fixed dt=%.4f, substeps=%d)\n",
+    std::printf("unavoidable: stage 5 running (fixed dt=%.4f, substeps=%d)\n",
                 kFixedDt, kSubSteps);
 
     if (screenshot_mode_) {
@@ -301,6 +445,18 @@ int App::run(int argc, char** argv) {
         for (int i = 0; i < 60; ++i) {
             poll_events();
             update(input_.state(), static_cast<float>(kFixedDt));
+            render();
+        }
+        // CI 5.2: добить обоих манекенов синтетическими ударами —
+        // снимок «после смерти» должен быть без скелетов и полосок.
+        // Удар = прямой take_hit (CI ставит сцену, а не гоняет стейт-
+        // машину Player: ветка проверяет рендер деспауна, не хитбоксы).
+        if (kill_dummies_) {
+            for (CombatDummy& d : dummies_) {
+                if (d.has_body()) {
+                    d.take_hit(physics_, CombatDummy::kMaxHp);   // 100 HP
+                }
+            }
             render();
         }
         if (!save_screenshot(screenshot_path_.c_str())) {

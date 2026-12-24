@@ -48,6 +48,8 @@ PFNGLPIXELSTOREIPROC PixelStorei = nullptr;
 // Этап 1.
 PFNGLGETUNIFORMLOCATIONPROC GetUniformLocation = nullptr;
 PFNGLUNIFORMMATRIX4FVPROC UniformMatrix4fv = nullptr;
+// Этап 4: HUD-полоска (mat3x2).
+PFNGLUNIFORMMATRIX3X2FVPROC UniformMatrix3x2fv = nullptr;
 PFNGLUNIFORM3FPROC Uniform3f = nullptr;
 PFNGLUNIFORM1FPROC Uniform1f = nullptr;
 PFNGLUNIFORM1IPROC Uniform1i = nullptr;
@@ -119,6 +121,7 @@ bool load_all() {
     // Этап 1: uniform'ы, текстуры, depth.
     load(GetUniformLocation, "glGetUniformLocation", ok);
     load(UniformMatrix4fv, "glUniformMatrix4fv", ok);
+    load(UniformMatrix3x2fv, "glUniformMatrix3x2fv", ok);   // HUD этапа 4
     load(Uniform3f, "glUniform3f", ok);
     load(Uniform1f, "glUniform1f", ok);
     load(Uniform1i, "glUniform1i", ok);

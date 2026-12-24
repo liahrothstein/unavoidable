@@ -132,7 +132,7 @@ void run(unav::Player& player, unav::PhysicsWorld& world,
     const glm::vec3 fwd(0.0f, 0.0f, -1.0f);   // мировой -Z: «на север», к дому
     const glm::vec3 right(1.0f, 0.0f, 0.0f);
     for (int i = 0; i < num_steps; ++i) {
-        player.fixed_update(in, world, fwd, right, kDt);
+        player.fixed_update(in, world, fwd, right, fwd, kDt);   // aim = fwd
         world.step(kDt, kSubSteps);
         for (std::size_t a = 0; a < static_cast<std::size_t>(unav::Action::Count); ++a) {
             in.pressed[a] = false;

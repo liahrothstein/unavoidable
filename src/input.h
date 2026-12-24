@@ -22,6 +22,7 @@ enum class Action : std::uint8_t {
     Map,          // M — карта
     AttackLight,  // ЛКМ
     AttackHeavy,  // ПКМ
+    RespawnDummies,  // R — debug этапа 5: хилка манекеней (не GDD-действие)
     Count,
 };
 

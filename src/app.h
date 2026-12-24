@@ -15,6 +15,7 @@
 
 #include <glm/glm.hpp>
 
+#include "combat.h"
 #include "input.h"
 #include "physics_world.h"
 #include "player.h"
@@ -65,6 +66,16 @@ private:
     // (GL-контекст уже создан). ctx — this App.
     static const PropCollider* prop_bounds_of(void* ctx, const std::string& prefab);
 
+    // Этап 5: прицел — экран (мышь) → мировая точка на полу (у=0).
+    // Ортокамера: NDC-луч мыши пересекает плоскость пола, мировая
+    // точка = origin + t*dir. Возвращает false, если луч в небо
+    // (практически невозможен при орто-ракурсе, но честность превыше).
+    // НЕ const: camera() отдаёт неконстную ссылку (юниформ-кэш рендера).
+    bool mouse_world_point(const InputState& in, glm::vec3* out);
+
+    // Этап 5: применить событие удара к манекеням (урон + отброс).
+    void apply_strike_to_dummies(const StrikeEvent& strike);
+
     SDL_Window* window_ = nullptr;
     SDL_GLContext gl_ = nullptr;
     bool quit_ = false;
@@ -72,6 +83,9 @@ private:
     std::string screenshot_path_;
     std::string spawn_name_ = "player";   // --spawn=<имя> из zone.spawns
     bool no_hide_ = false;                // --no-hide: A/B-верификация скрытия
+    // --kill-dummies (CI 5.2): до снимка добить обоих манекенов
+    // синтетическими ударами — кадр должен быть БЕЗ скелетов/полосок.
+    bool kill_dummies_ = false;
     std::filesystem::path assets_root_;   // запоминаем для init() сцены
 
     Input input_;
@@ -80,6 +94,13 @@ private:
     Player player_;
     FrameStats stats_;
     std::unique_ptr<Zone> zone_;   // мир-сцена этапа 3 (null, если зоны нет)
+
+    // Этап 5: тренировочные манекены (два, по бокам от центра поляны —
+    // бей лёгким/тяжёлым и смотри урон/отброс; хилка для повторных
+    // забегов — R, в update). 5.1: рендер — GLB-скелеты (не боксы).
+    static constexpr int kDummyCount = 2;
+    CombatDummy dummies_[kDummyCount];
+    const GlbModel* skel_model_ = nullptr;   // enemy_skel_melee (MeshPool)
 };
 
 }  // namespace unav
