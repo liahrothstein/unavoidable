@@ -35,6 +35,12 @@ public:
     // Динамический куб для smoke-теста (полуразмер h, плотность 1).
     b3BodyId create_dynamic_cube(float cx, float cy, float cz, float h);
 
+    // Динамическая КАПСУЛА как у игрока (радиус 0.35, полувысота
+    // 0.5): тест-мир этапа 6 кладёт её как «игрока» — регрессия
+    // «враги не бьют» жила именно в ней: луч выстрела упирался в
+    // капсулу и считал её препятствием. API для тестов, не для гейма.
+    b3BodyId create_dynamic_capsule(float cx, float cy, float cz);
+
     b3Pos position(b3BodyId body) const { return b3Body_GetPosition(body); }
     bool is_awake(b3BodyId body) const { return b3Body_IsAwake(body); }
 

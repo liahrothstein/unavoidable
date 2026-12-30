@@ -61,10 +61,15 @@ void build_zone_blockers(const Zone& zone, PhysicsWorld& world,
         if (max_dim < kBlockerMinSize) {
             continue;   // мелкий декор: перешагивается, без хулла
         }
-        // Хулл по габариту, центр — на высоте центра AABB (модель стоит
-        // на полу через y_offset; в физике ставим так же).
+        // Хулл по габариту. РЕНДЕР ставит модель на пол через
+        // y_offset = -bounds_min.y (scene_render.cpp): в prop-локали
+        // модель занимает [pos.y, pos.y + H]. Физика ОБЯЗАНА совпадать,
+        // иначе валун «утоплен»: старая формула центра (min+max)/2
+        // держала вершину boulder01 на 0.75 м вместо 1.49 — луч
+        // выстрела (y=1.0) летел НАД камнем, укрытие не работало
+        // (ревью: «лучник бьёт за камнем»).
         const float cx = prop.pos.x;
-        const float cy = prop.pos.y + (col->bounds_min.y + col->bounds_max.y) / 2.0f;
+        const float cy = prop.pos.y + size.y / 2.0f;
         const float cz = prop.pos.z;
         world.create_static_box_rot(cx, cy, cz,
                                     size.x / 2.0f, size.y / 2.0f, size.z / 2.0f,

@@ -110,6 +110,7 @@ add_library(unavoidable_core STATIC
     src/app.cpp
     src/camera.cpp
     src/combat.cpp
+    src/enemy.cpp
     src/glb_mesh.cpp
     src/gl_loader.cpp
     src/input.cpp
@@ -216,6 +217,14 @@ if(MSVC)
     target_compile_options(combat_test PRIVATE /utf-8)
 endif()
 add_test(NAME combat_test COMMAND combat_test)
+# ── Stage-6 enemy test: FSM patrol→aggro→attack→return, hearing, ────
+# death=despawn+bone drop, profiles ×3 (melee/heavy/ranged).
+add_executable(enemy_test tests/enemy_test.cpp)
+target_link_libraries(enemy_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(enemy_test PRIVATE /utf-8)
+endif()
+add_test(NAME enemy_test COMMAND enemy_test)
 
 # ── CI-friendly convenience: ctest summary ────────────────────────────────
 set(CTEST_OUTPUT_ON_FAILURE ON CACHE BOOL "" FORCE)

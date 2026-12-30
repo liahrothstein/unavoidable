@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <cstring>
 #include <vector>
 
@@ -144,6 +145,63 @@ bool App::init() {
         }
     }
 
+    // Этап 6: патрули врагов в угодьях (GDD §5.3, §12): 3 мечника
+    // кольцом по поляне, тяжёлый — медленный обход центра, лучник —
+    // дальний патруль с «зорким» агро-радиусом. Все спавнятся над
+    // полом (осадка физикой), маршруты — в стороне от спавна игрока,
+    // чтобы первый шаг из дома не был мгновенной сварой.
+    {
+        enemy_models_[0] = scene_.mesh_pool().load_prefab(assets_root_, "enemy_skel_melee");
+        enemy_models_[1] = scene_.mesh_pool().load_prefab(assets_root_, "enemy_skel_heavy");
+        enemy_models_[2] = scene_.mesh_pool().load_prefab(assets_root_, "enemy_skel_ranged");
+        bone_model_ = scene_.mesh_pool().load_prefab(assets_root_, "skull01");
+        if (enemy_models_[0] == nullptr) {
+            std::fprintf(stderr,
+                         "unavoidable: warning: enemy GLB missing — "
+                         "enemies still simulate (render stub)\n");
+        }
+
+        // Мечники ×3: треугольник патруля ДАЛЬНЕ полукруга поляны —
+        // не в агро-радиусе игрока при старте (иначе свара на первом
+        // шаге из дома; поймано прогоном: -10 hp в первые секунды).
+        const glm::vec2 ring[3] = {glm::vec2(14.0f, 6.0f),
+                                   glm::vec2(-6.0f, 16.0f),
+                                   glm::vec2(2.0f, -16.0f)};
+        for (int i = 0; i < 3; ++i) {
+            glm::vec3 pts[3] = {glm::vec3(ring[i].x, 0.0f, ring[i].y),
+                                glm::vec3(ring[(i + 1) % 3].x, 0.0f,
+                                          ring[(i + 1) % 3].y),
+                                glm::vec3(ring[(i + 2) % 3].x, 0.0f,
+                                          ring[(i + 2) % 3].y)};
+            if (!enemies_[i].init(physics_, kEnemyMelee,
+                                  pts[0] + glm::vec3(0.0f, 1.0f, 0.0f), pts, 3)) {
+                std::fprintf(stderr, "unavoidable: melee enemy init failed\n");
+                return false;
+            }
+        }
+        // Тяжёлый: короткая петля у алтаря (медленный, плотный).
+        {
+            glm::vec3 pts[2] = {glm::vec3(-13.0f, 0.0f, -6.0f),
+                                glm::vec3(-8.0f, 0.0f, -9.0f)};
+            if (!enemies_[3].init(physics_, kEnemyHeavy,
+                                  pts[0] + glm::vec3(0.0f, 1.0f, 0.0f), pts, 2)) {
+                std::fprintf(stderr, "unavoidable: heavy enemy init failed\n");
+                return false;
+            }
+        }
+        // Лучник: дальняя дуга по краю поляны (зоркий, хрупкий).
+        {
+            glm::vec3 pts[3] = {glm::vec3(16.0f, 0.0f, 14.0f),
+                                glm::vec3(20.0f, 0.0f, 4.0f),
+                                glm::vec3(13.0f, 0.0f, 20.0f)};
+            if (!enemies_[4].init(physics_, kEnemyRanged,
+                                  pts[0] + glm::vec3(0.0f, 1.0f, 0.0f), pts, 3)) {
+                std::fprintf(stderr, "unavoidable: ranged enemy init failed\n");
+                return false;
+            }
+        }
+    }
+
     return true;
 }
 
@@ -215,6 +273,59 @@ void App::apply_strike_to_dummies(const StrikeEvent& strike) {
     }
 }
 
+void App::apply_strike_to_enemies(const StrikeEvent& strike) {
+    // Этап 6: враги получают тот же удар, что манекени: тело врага —
+    // тоже динамическая капсула Box3D, resolve_strike их находит.
+    // Отброс ДО урона (смерть деспаунит тело — как манекенам 5.2).
+    const glm::vec3 from = player_.render_position();
+    for (int i = 0; i < strike.count; ++i) {
+        for (Enemy& e : enemies_) {
+            if (!e.has_body() || !B3_ID_EQUALS(e.body(), strike.bodies[i])) {
+                continue;
+            }
+            glm::vec3 kick = e.render_position() - from;
+            kick.y = 0.0f;
+            if (glm::dot(kick, kick) > 1e-8f) {
+                apply_kick(e.body(), glm::normalize(kick),
+                           strike.profile.kick_speed);
+            }
+            e.take_hit(physics_, strike.profile.damage);
+        }
+    }
+}
+
+void App::try_pickup_bones(const InputState& in) {
+    // E рядом с костью (радиус подбора 1.5 м — чуть больше дошины):
+    // кость в «инвентаре» (счётчик; сам grid-инвентарь — этап 7).
+    if (!in.pressed[static_cast<std::size_t>(Action::Interact)]) {
+        return;
+    }
+    const glm::vec3 p = player_.render_position();
+    for (Enemy& e : enemies_) {
+        if (!e.has_drop() || e.drop().taken) {
+            continue;
+        }
+        const glm::vec3 d = e.drop().pos - p;
+        if (glm::length(glm::vec2(d.x, d.z)) < 1.5f) {
+            e.consume_drop();
+            ++bones_collected_;
+            std::printf("unavoidable: bone collected (%d total)\n",
+                        bones_collected_);
+        }
+    }
+}
+
+glm::vec3 App::player_velocity() const {
+    // Скорость капсулы игрока (для «слуха бега» врагов): Box3D отдаёт
+    // линейную скорость тела. На спящем теле — нули.
+    if (!b3Body_IsValid(player_.body())) {
+        return glm::vec3(0.0f);
+    }
+    const b3Vec3 v = b3Body_GetLinearVelocity(player_.body());
+    return glm::vec3(static_cast<float>(v.x), static_cast<float>(v.y),
+                     static_cast<float>(v.z));
+}
+
 void App::shutdown() {
     scene_.shutdown();
     if (gl_ != nullptr) {
@@ -282,7 +393,34 @@ void App::update(const InputState& in, float dt) {
     // Фронт-семантика: count > 0 только в шаг страйка.
     if (player_.consume_strike().count > 0) {
         apply_strike_to_dummies(player_.consume_strike());
+        apply_strike_to_enemies(player_.consume_strike());
     }
+
+    // Этап 6: ФСМ врагов — патруль/погоня/атака/возврат. Урон игроку
+    // (замах кончился, игрок в досягаемости) приходит из Enemy; HP
+    // игрока — в GDD §5 «бой», урон/смерть героя переносим честно
+    // (этап 4+: смерть = труп с лутом, пока — урон в консоль/HUD-число).
+    for (Enemy& e : enemies_) {
+        float damage = 0.0f;
+        bool kick = false;
+        e.fixed_update(physics_, dt, player_.render_position(),
+                       player_velocity(), damage, kick);
+        if (damage > 0.0f) {
+            player_hp_ -= damage;
+            std::printf("unavoidable: player hit by enemy: -%.0f hp (now %.0f)\n",
+                        damage, player_hp_);
+            if (kick) {
+                // Отброс игрока от врага (GDD §5.2: тяжёлый сбивает
+                // с ног массой) — импульс по направлению «враг→игрок».
+                const glm::vec3 away =
+                    glm::normalize(player_.render_position() - e.render_position());
+                apply_kick(player_.body(), away, kEnemyHeavy.kick_speed);
+            }
+        }
+    }
+
+    // Этап 6: подбор костей (E рядом с дропом) — валюта бартера.
+    try_pickup_bones(in);
 
     // R — хилка манекеней: по-быстрому переиграть серию ударов
     // (тренировка без перезапуска). R не в GDD-карте — добавили как
@@ -327,15 +465,19 @@ void App::render() {
     glm::mat4 model = glm::translate(glm::mat4(1.0f), pos);
     model = glm::scale(model, half * 2.0f);
 
-    // Скелеты-манекены (5.1): сет в SceneRender ПЕРЕД draw() — рисуются
-    // внутри кадра после пропов (боксы до draw() глохли в glClear).
-    // Yaw — лицом к игроку: манекен «реагирует» на подход героя.
+    // Скелеты-манекены (5.1) + враги-скелеты (6): сет в SceneRender
+    // ПЕРЕД draw() — рисуются внутри кадра после пропов (боксы до
+    // draw() глохли в glClear). Yaw — лицом к игроку: манекен
+    // «реагирует», враг в Attack и так повёрнут (face_to), в погоне —
+    // лицом по ходу; для простоты сету задаём «лицом к игроку».
     // 5.2: мёртвые НЕ РИСУЮТСЯ И НЕ ПОЛУЧАЮТ ПОЛОСКУ — деспаун из
     // физики означает «тела нет»: ни меша, ни HP, ни тени удара.
+    // 6: дроп-кости рисуются МЕШАМИ на полу (взятая — исчезает).
     {
-        SceneRender::Skeleton skels[kDummyCount];
-        float hp01[kDummyCount];
-        bool alive[kDummyCount];
+        constexpr int kMaxSkels = kDummyCount + kEnemyCount;
+        SceneRender::Skeleton skels[kMaxSkels];
+        float hp01[kMaxSkels];
+        bool alive[kMaxSkels];
         int visible = 0;
         for (int i = 0; i < kDummyCount; ++i) {
             if (!dummies_[i].has_body()) {
@@ -349,12 +491,59 @@ void App::render() {
             alive[visible] = dummies_[i].alive();
             ++visible;
         }
-        scene_.set_skeletons(skels, hp01, alive, visible);
+        // Этап 6: враги — модели по типу (melee/heavy/ranged).
+        static constexpr int kModelOf[kEnemyCount] = {0, 0, 0, 1, 2};
+        for (int i = 0; i < kEnemyCount; ++i) {
+            if (!enemies_[i].has_body()) {
+                continue;   // умер — исчез (кость-дроп осталась)
+            }
+            skels[visible].model = enemy_models_[kModelOf[i]];
+            skels[visible].position = enemies_[i].render_position();
+            const glm::vec3 to_player = pos - skels[visible].position;
+            skels[visible].yaw = std::atan2(to_player.x, to_player.z);
+            hp01[visible] = enemies_[i].hp() / enemies_[i].profile().max_hp;
+            alive[visible] = enemies_[i].alive();
+            ++visible;
+        }
+        // Этап 6 (ревью: «полоска хп только при наведении курсора»):
+        // точка пола под мышью — фокус полосок HP. mouse_world_point
+        // использует ПОСЛЕДНИЙ ввод (input_.state()); NaN в Y = мышь
+        // вне пола/луч мимо — полосок нет вовсе.
+        glm::vec3 focus(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
+        {
+            glm::vec3 world;
+            if (mouse_world_point(input_.state(), &world)) {
+                focus = world;
+            }
+        }
+        scene_.set_skeletons(skels, hp01, alive, visible, focus);
+
+        // Дроп-кости (6): череп-трофей на полу, пока не подобран E.
+        for (const Enemy& e : enemies_) {
+            if (e.has_drop() && !e.drop().taken && bone_model_ != nullptr) {
+                // ~30 см: модель skull01 — натуральная скелет-голова
+                // ~1.5 м поперёк (ревью юзера: «череп огромный»).
+                const float span = std::max(bone_model_->bounds_max.x -
+                                                bone_model_->bounds_min.x,
+                                            bone_model_->bounds_max.z -
+                                                bone_model_->bounds_min.z);
+                const float bone_scale = span > 1e-3f ? 0.30f / span : 1.0f;
+                // На ПОЛУ: дроп-поза = центр капсулы врага (y до 1.8
+                // при смерти в прыжке/осадке) — иначе кость «висела в
+                // воздухе» на высоте врага (ловлено CI-снимком: кость
+                // рисовалась поверх меша врага и терялась в нём).
+                glm::vec3 bone_pos = e.drop().pos;
+                bone_pos.y = 0.0f;
+                scene_.add_transient_prop(bone_model_, bone_pos, bone_scale);
+            }
+        }
     }
 
     // HUD-полоска стамины (этап 4): доля бака + флаг гистерезиса.
+    // Этап 6: рядом (выше) — HP игрока: урон врагов виден на экране.
     const float stamina01 = player_.stamina() / player_.tuning().stamina_max;
-    scene_.draw(model, zone_.get(), stamina01, player_.exhausted());
+    scene_.draw(model, zone_.get(), stamina01, player_.exhausted(),
+                player_hp_ / kPlayerMaxHp);
     SDL_GL_SwapWindow(window_);
 }
 
@@ -428,6 +617,9 @@ int App::run(int argc, char** argv) {
             no_hide_ = true;
         } else if (std::strncmp(argv[i], "--kill-dummies", 14) == 0) {
             kill_dummies_ = true;
+        } else if (std::strncmp(argv[i], "--kill-enemies", 15) == 0) {
+            // Этап 6: кадр с дропом-черепом (проверка масштаба кости).
+            kill_enemies_ = true;
         }
     }
     assets_root_ = find_assets_root(argc > 0 ? argv[0] : "");
@@ -456,6 +648,32 @@ int App::run(int argc, char** argv) {
                 if (d.has_body()) {
                     d.take_hit(physics_, CombatDummy::kMaxHp);   // 100 HP
                 }
+            }
+            render();
+        }
+        // --kill-enemies (CI этапа 6): убить ОДНОГО ближнего врага —
+        // кадр с черепом-дропом на полу (проверка масштаба/позиции
+        // кости: ревью «череп огромный»). Ближайший к спавну мечник.
+        if (kill_enemies_) {
+            Enemy* nearest = nullptr;
+            float best = 1e9f;
+            for (Enemy& e : enemies_) {
+                if (e.has_body()) {
+                    const float d =
+                        glm::length(player_.render_position() - e.render_position());
+                    if (d < best) {
+                        best = d;
+                        nearest = &e;
+                    }
+                }
+            }
+            if (nearest != nullptr) {
+                nearest->take_hit(physics_, nearest->profile().max_hp);
+                std::printf("CI kill: enemy at (%.1f, %.1f, %.1f), drop=%d\n",
+                            nearest->render_position().x,
+                            nearest->render_position().y,
+                            nearest->render_position().z,
+                            nearest->has_drop() ? 1 : 0);
             }
             render();
         }

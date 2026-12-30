@@ -16,6 +16,7 @@
 #include <glm/glm.hpp>
 
 #include "combat.h"
+#include "enemy.h"
 #include "input.h"
 #include "physics_world.h"
 #include "player.h"
@@ -75,6 +76,12 @@ private:
 
     // Этап 5: применить событие удара к манекеням (урон + отброс).
     void apply_strike_to_dummies(const StrikeEvent& strike);
+    // Этап 6: то же для врагов (урон/смерть → дроп кости).
+    void apply_strike_to_enemies(const StrikeEvent& strike);
+    // Этап 6: подбор кости (E рядом с дропом) — в update().
+    void try_pickup_bones(const InputState& in);
+    // Скорость игрока (слух бега врагов, GDD §2.4).
+    glm::vec3 player_velocity() const;
 
     SDL_Window* window_ = nullptr;
     SDL_GLContext gl_ = nullptr;
@@ -86,6 +93,9 @@ private:
     // --kill-dummies (CI 5.2): до снимка добить обоих манекенов
     // синтетическими ударами — кадр должен быть БЕЗ скелетов/полосок.
     bool kill_dummies_ = false;
+    // --kill-enemies (CI 6): убить ближайшего к спавну врага — кадр
+    // с черепом-дропом на полу (проверка масштаба кости ~30 см).
+    bool kill_enemies_ = false;
     std::filesystem::path assets_root_;   // запоминаем для init() сцены
 
     Input input_;
@@ -101,6 +111,19 @@ private:
     static constexpr int kDummyCount = 2;
     CombatDummy dummies_[kDummyCount];
     const GlbModel* skel_model_ = nullptr;   // enemy_skel_melee (MeshPool)
+
+    // Этап 6 (GDD §5.3/§12): патрули врагов — 3 мечника + 1 тяжёлый +
+    // 1 лучник в угодьях, ФСМ патруль→агр→атака→возврат; смерть =
+    // деспаун + кость-дроп (валюта бартера). Модели — GLB из MeshPool.
+    static constexpr int kEnemyCount = 5;
+    Enemy enemies_[kEnemyCount];
+    const GlbModel* enemy_models_[3] = {};   // [melee, heavy, ranged]
+    const GlbModel* bone_model_ = nullptr;   // skull01 — дроп-кость
+    int bones_collected_ = 0;   // счётчик подбора (бартер — этап 8)
+    // HP игрока (GDD §5: урон врагов; смерть героя = труп с лутом —
+    // этап 9 «смерть, дебаффы», пока — урон в лог + HUD-полоска).
+    static constexpr float kPlayerMaxHp = 100.0f;
+    float player_hp_ = kPlayerMaxHp;
 };
 
 }  // namespace unav

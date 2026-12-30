@@ -87,4 +87,30 @@ b3BodyId PhysicsWorld::create_dynamic_cube(float cx, float cy, float cz, float h
     return body;
 }
 
+b3BodyId PhysicsWorld::create_dynamic_capsule(float cx, float cy, float cz) {
+    // Капсула игрока (player.cpp: центр y≈0.85 над полом, центр1/2
+    // на ±0.5, радиус 0.35) — для тест-мира «игрок стоит в N метрах».
+    b3BodyDef def = b3DefaultBodyDef();
+    def.type = b3_dynamicBody;
+    def.position.x = cx;
+    def.position.y = cy;
+    def.position.z = cz;
+    def.motionLocks.angularX = true;
+    def.motionLocks.angularY = true;
+    def.motionLocks.angularZ = true;
+    b3BodyId body = b3CreateBody(world_, &def);
+    if (!b3Body_IsValid(body)) {
+        return body;
+    }
+
+    b3Capsule capsule{};
+    capsule.center1 = b3Vec3{0.0f, 0.5f, 0.0f};
+    capsule.center2 = b3Vec3{0.0f, -0.5f, 0.0f};
+    capsule.radius = 0.35f;
+    b3ShapeDef shape_def = b3DefaultShapeDef();
+    shape_def.density = 1.0f;
+    b3CreateCapsuleShape(body, &shape_def, &capsule);
+    return body;
+}
+
 }  // namespace unav

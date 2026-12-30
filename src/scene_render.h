@@ -22,6 +22,11 @@
 
 namespace unav {
 
+// Радиус «наведения» для полоски HP (ревью: «только при наведении
+// курсора»): расстояние XZ от точки пола под курсором до скелета,
+// м. 1.1 м — чуть шире плеч модели: курсор на теле = полоска.
+constexpr float kFocusRadius = 1.1f;
+
 class Zone;
 
 class SceneRender {
@@ -37,11 +42,13 @@ public:
     void resize(std::size_t width, std::size_t height);
 
     // Один кадр сцены: земля, дома (Diablo-скрытие), пропы/лут, герой
-    // + HUD-полоска стамины (этап 4.2.2: шкала 0..1, флаг «выдохся» —
+    // + HUD-полоски (этап 4.2.2 стамина: шкала 0..1, флаг «выдохся» —
     // красная фаза: бак был высажен в ноль, медленный реген до
-    // СЕРЕДИНЫ шкалы, дальше обычный).
+    // СЕРЕДИНЫ шкалы, дальше обычный; этап 6 HP игрока — полоска
+    // НАД стаминой, красная, звонкая на тёмном фоне леса).
     void draw(const glm::mat4& hero_matrix, const Zone* zone,
-              float stamina01 = 1.0f, bool exhausted = false);
+              float stamina01 = 1.0f, bool exhausted = false,
+              float hero_hp01 = 1.0f);
 
     Camera& camera() { return camera_; }
 
@@ -60,8 +67,18 @@ public:
         glm::vec3 position{0.0f};         // центр тела Box3D
         float yaw = 0.0f;                  // лицом к игроку
     };
+    // Этап 6 (ревью: «полоска хп только при наведении курсора»):
+    // focus — мировая точка пола под курсором (y≈0); NaN в Y = «мышь
+    // вне пола» → полосок нет вовсе. Полоска рисуется ТОЛЬКО у скелетов
+    // в kFocusRadius от точки — HUD не пестрит шкалами всех врагов.
     void set_skeletons(const Skeleton* skels, const float* hp01,
-                       const bool* alive, int count);
+                       const bool* alive, int count,
+                       const glm::vec3& focus);
+    // Этап 6: разовый проп кадра (дроп-кость на полу): живёт до draw(),
+    // App перезадаёт каждый кадр — «транзиентный» слой поверх зоны.
+    // scale: череп-дроп ~30 см (модель натуральной кости — ревью юзера).
+    void add_transient_prop(const GlbModel* model, const glm::vec3& position,
+                            float scale);
 
 private:
     // Компиляция шейдера с логом; 0 при ошибке (как в DebugRender этапа 0).
@@ -76,9 +93,15 @@ private:
         glm::vec3 position{0.0f};
         float yaw = 0.0f;                // поворот вокруг Y
         float y_offset = 0.0f;            // модели origin в центре → ставим на пол
+        // Этап 6: масштаб пропа (дроп-кость ~30 см — ревью юзера:
+        // «череп огромный», модель кости — натуральная скелет-голова
+        // ~1.5 м поперёк; 1.0 = без скейла, как у обычных пропов).
+        float scale = 1.0f;
     };
     bool load_zone_props(const Zone& zone, const std::filesystem::path& assets_root);
     void draw_props();
+    // Этап 6: транзиентные пропы (дроп-кости) — отрисовка + очистка слоя.
+    void draw_transient_props();
 
     // Скелеты-манекены (5.1): копия сета App на кадр + отрисовка GLB.
     void draw_skeletons();
@@ -109,6 +132,9 @@ private:
     // (4.2.2: stamina_resume = 50%), с середины снова янтарная —
     // игрок видит «выдохся / отдышался» без единой цифры.
     void draw_stamina_bar(float stamina01, bool exhausted);
+    // Этап 6: HP игрока — полоска над стаминой (GDD §5 «бой»: урон
+    // врагов теперь виден игроку, ревью: «где хп бар?»).
+    void draw_hero_hp_bar(float hp01);
     // Один NDC-квад [0..1]² по u_model: смещение/размер задаёт caller.
     void draw_hud_quad(const glm::vec2& corner, const glm::vec2& size,
                        const glm::vec3& color);
@@ -146,6 +172,9 @@ private:
     int u_fog_density_ = -1;
 
     std::vector<Prop> props_;
+    // Этап 6: транзиентные пропы кадра (дроп-кости) — сбрасываются
+    // в начале draw(), App перезадаёт после set_skeletons.
+    std::vector<Prop> transient_props_;
 
     // Скелеты-манекены этапа 5.1 (сет от App, копия на кадр).
     std::vector<Skeleton> skeletons_;
@@ -153,6 +182,8 @@ private:
     std::vector<glm::vec3> hp_positions_;
     std::vector<float> hp_values01_;
     std::vector<char> hp_alive_;
+    // Точка пола под курсором (y=NaN: вне пола → полосок нет).
+    glm::vec3 hp_focus_{};
 
     Camera camera_;
 };

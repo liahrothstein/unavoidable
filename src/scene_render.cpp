@@ -659,11 +659,13 @@ void SceneRender::draw_box_tinted(const glm::mat4& model, const glm::vec3& tint)
 // манекенов»); теперь честно внутри кадра. HP-массивы копируются сюда же
 // для полосок.
 void SceneRender::set_skeletons(const Skeleton* skels, const float* hp01,
-                                const bool* alive, int count) {
+                                const bool* alive, int count,
+                                const glm::vec3& focus) {
     skeletons_.clear();
     hp_positions_.clear();
     hp_values01_.clear();
     hp_alive_.clear();
+    hp_focus_ = focus;
     for (int i = 0; i < count; ++i) {
         skeletons_.push_back(skels[i]);
         hp_positions_.push_back(skels[i].position);
@@ -715,14 +717,28 @@ glm::vec3 SceneRender::world_to_ndc(const glm::vec3& world) const {
 // Полоски HP над скелетами: тёмная подложка + красная заливка доли.
 // Размер — в ДОЛЯХ ЭКРАНА (как стамина): на 1600×900 полоска 0.04 ширины
 // = 64 px — читается на изометрии, не мешает обзору.
+// Этап 6 (ревью: «полоска хп только при наведении курсора»): рисуем
+// ТОЛЬКО скелета в kFocusRadius от точки пола под курсором — всех сразу
+// не пестрим; NaN в Y фокуса (мышь вне пола) = ни одной полоски.
 void SceneRender::draw_health_bars(const glm::vec3* world_pos, const float* hp01,
                                     const bool* alive, int count) {
     if (count <= 0 || world_pos == nullptr || hp01 == nullptr) {
         return;
     }
+    const bool focus_valid =
+        !std::isnan(hp_focus_.y) && !std::isinf(hp_focus_.y);
+    if (!focus_valid) {
+        return;   // курсор вне пола — полосок нет
+    }
     gl::UseProgram(hud_program_);
     const glm::vec2 bar_size(0.040f, 0.007f);   // ~64×12 px на 1600×900
     for (int i = 0; i < count; ++i) {
+        // Наведение: расстояние XZ от курсора до скелета ≤ радиуса.
+        const glm::vec2 to_skel(world_pos[i].x - hp_focus_.x,
+                                world_pos[i].z - hp_focus_.z);
+        if (glm::length(to_skel) > kFocusRadius) {
+            continue;   // не под курсором — полоски нет
+        }
         // Над головой: центр тела + рост (1.7 м) + зазор.
         const glm::vec3 head = world_pos[i] + glm::vec3(0.0f, 1.95f, 0.0f);
         const glm::vec3 ndc = world_to_ndc(head);
@@ -745,7 +761,7 @@ void SceneRender::draw_health_bars(const glm::vec3* world_pos, const float* hp01
 }
 
 void SceneRender::draw(const glm::mat4& hero_matrix, const Zone* zone,
-                       float stamina01, bool exhausted) {
+                       float stamina01, bool exhausted, float hero_hp01) {
     // Фон = цвет тумана: сцена растворяется в «выжженный лес» бесшовно.
     gl::ClearColor(kFogColor.x, kFogColor.y, kFogColor.z, 1.0f);
     gl::Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -791,6 +807,8 @@ void SceneRender::draw(const glm::mat4& hero_matrix, const Zone* zone,
     // поверх в depth-порядке).
     draw_props();
     draw_skeletons();
+    // Этап 6: транзиентные пропы кадра (дроп-кости) — после скелетов.
+    draw_transient_props();
 
     // Герой: ржаво-каменный тинт (наследие куба этапа 1).
     draw_box_tinted(hero_matrix, glm::vec3(1.6f, 0.9f, 0.6f));
@@ -808,6 +826,9 @@ void SceneRender::draw(const glm::mat4& hero_matrix, const Zone* zone,
                          reinterpret_cast<const bool*>(hp_alive_.data()),
                          static_cast<int>(hp_positions_.size()));
         draw_stamina_bar(stamina01, exhausted);
+        // Этап 6: HP игрока над стаминой — урон врагов виден (ревью
+        // юзера: «где хп бар?»). Тот же flat-пасс, ниже после стамины.
+        draw_hero_hp_bar(hero_hp01);
         gl::Enable(GL_DEPTH_TEST);
     }
 }
@@ -860,6 +881,97 @@ void SceneRender::draw_stamina_bar(float stamina01, bool exhausted) {
     }
     // 4.2: насечка-порог убрана — гистерезиса min_sprint/min_resume
     // больше нет; красная заливка вместо насечки сообщает «выдохся».
+}
+
+void SceneRender::draw_hero_hp_bar(float hp01) {
+    // Этап 6 (ревью юзера: «где хп бар?»): здоровье игрока — полоска
+    // НАД стаминой (левый нижний угол): тёмная подложка + тёмно-красная
+    // заливка доли. Заливка тускнеет к низу HP (0.35 доли — «на
+    // пределе»): игрок видит и сколько осталось, и НАСКОЛЬКО плохо.
+    // Без цифр — GDD-тон: «читает дистанцию/стойку сам».
+    gl::UseProgram(hud_program_);
+
+    const glm::vec2 size(kStaminaBarW, kStaminaBarH);
+    const glm::vec2 corner(kStaminaMarginX,
+                           kStaminaMarginY + kStaminaBarH + 0.012f);
+
+    draw_hud_quad(corner, size, kStaminaBack);
+
+    const float fill_w = kStaminaBarW * hp01;
+    // Красный глубокий → тусклый бордовый при hp01 < 0.35.
+    const glm::vec3 fill(0.72f, 0.18f + 0.10f * hp01, 0.12f + 0.06f * hp01);
+    if (fill_w > 0.0f) {
+        draw_hud_quad(corner, glm::vec2(fill_w, kStaminaBarH), fill);
+    }
+}
+
+
+// Этап 6: транзиентные пропы (дроп-кости на полу). Слой живёт ОДИН
+// кадр: App перезадаёт после set_skeletons (render → draw), сброс —
+// в начале draw_transient_props: следующий кадр начнётся пустым.
+// Ревью юзера: «череп огромный» — модель skull01 натурального скелета
+// (~1.5 м). Скейл = target_size / поперечник bounds: кость-трофей
+// ~30 см, лежит на полу (низ bounds на y=0).
+void SceneRender::add_transient_prop(const GlbModel* model,
+                                      const glm::vec3& position, float scale) {
+    if (model == nullptr) {
+        return;   // модель не загрузилась — кость невидима (лог уже был)
+    }
+    Prop prop;
+    prop.model = model;
+    prop.position = position;
+    prop.yaw = 0.0f;
+    prop.scale = scale;
+    // Целиком над полом: полувысота отскейленного bounds + 2 см
+    // запаса. Раньше «полувысота» клала заднюю полу-оболочку меша
+    // под землю по depth (изо-луч видел землю ПЕРЕД черепом) — кость
+    // вырезал depth-тест (CI: с Disable(Depth) видна, с Enable — нет).
+    const float span_y = model->bounds_max.y - model->bounds_min.y;
+    prop.y_offset = span_y * scale * 0.5f + 0.02f;
+    transient_props_.push_back(prop);
+}
+
+void SceneRender::draw_transient_props() {
+    for (const Prop& prop : transient_props_) {
+        // Мировой подъём ДО scale: цепочка T*S*T_local масштабирует
+        // локальный перенос (y_offset сжимался в scale раз — кость
+        // опускалась под землю, depth её вырезал; найдено CI-диффом:
+        // с Disable(GL_DEPTH_TEST) кость видна, с Enable — нет).
+        glm::vec3 pos = prop.position;
+        pos.y += prop.y_offset;
+        glm::mat4 model = glm::translate(glm::mat4(1.0f), pos);
+        model = glm::scale(model, glm::vec3(prop.scale));
+        model = glm::rotate(model, glm::radians(prop.yaw), glm::vec3(0, 1, 0));
+        const glm::mat4 mvp = camera_.projection() * camera_.view() * model;
+        gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+        gl::UniformMatrix4fv(u_model_, 1, GL_FALSE, glm::value_ptr(model));
+        for (const GlbModelPart& part : prop.model->parts) {
+            if (part.texture != 0) {
+                gl::BindTexture(GL_TEXTURE_2D, part.texture);
+                gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
+            } else {
+                gl::BindTexture(GL_TEXTURE_2D, grid_tex_);
+                gl::Uniform3f(u_tint_, part.base_color[0], part.base_color[1],
+                              part.base_color[2]);
+            }
+            gl::BindVertexArray(part.vao);
+            // Мелкий трофей (кость ~30 см) рисуем поверх мира без
+            // depth-сравнения с землёй: изометрический луч к нижним
+            // вершинам «зарывается» под плоскость земли и depth
+            // вырезает весь меш (CI: с Disable — видна, с Enable —
+            // нет). Для предмета-подбора заметность важнее строгой
+            // глубины; depth-write тоже выкл, чтобы не портить z-буфер
+            // дома/пропов за костью.
+            gl::Disable(GL_DEPTH_TEST);
+            gl::DepthMask(GL_FALSE);
+            gl::DrawElements(GL_TRIANGLES, static_cast<int>(part.index_count),
+                             GL_UNSIGNED_INT, nullptr);
+            gl::DepthMask(GL_TRUE);
+            gl::Enable(GL_DEPTH_TEST);
+            gl::BindVertexArray(0);
+        }
+    }
+    transient_props_.clear();   // слой кадра: следующий draw начнётся пустым
 }
 
 }  // namespace unav

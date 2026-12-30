@@ -316,6 +316,76 @@ void test_zone_world(const std::filesystem::path& zone_file) {
         check(!any_hidden, "occlusion: clear сбрасывает все стены");
     }
 
+    // 5f) ФИКС УТОПЛЕННЫХ ХУЛЛОВ (ревью-6: «лучник бьёт за камнем»):
+    // бокс-блокер пропа должен СТОЯТЬ НА ПОЛУ как рендер: world
+    // Y = [pos.y, pos.y + H]. Прежняя формула cy=(min+max)/2
+    // топила валун на полроста — луч выстрела y=1.0 летел над
+    // boulder01 (вершина хулла 0.75 при видимых 1.49). Проверяем
+    // мир с валуном: луч y=1.0 блокируется И капсула игрока
+    // не проходит сквозь камень. Проп-коллбэк отдаёт AABB как у
+    // boulder01 (Y [-0.74, 0.75], max-габарит 1.49 м ≥ 1 м).
+    {
+        unav::PhysicsWorld w_rock;
+        w_rock.create_static_box(0.0f, -0.5f, 0.0f, 60.0f, 0.5f, 60.0f);
+        const unav::PropCollider kRockCol{
+            glm::vec3(-1.0f, -0.74f, -0.75f),
+            glm::vec3(0.99f, 0.75f, 0.74f)};
+        const char* kRockZone = R"JSON({
+          "name": "rock", "ground": { "half": 10 },
+          "spawns": [], "houses": [],
+          "props": [ { "prefab": "boulder01", "pos": [3.0, 0.0, 0.0], "yaw": 0.0 } ],
+          "loot": []
+        })JSON";
+        const std::filesystem::path rock_file = zone_file.parent_path() / "zone_rock.json";
+        { std::ofstream f(rock_file, std::ios::binary); f << kRockZone; }
+        auto rz = unav::Zone::load(rock_file);
+        check(rz != nullptr, "rock zone parses");
+        if (rz != nullptr) {
+            const unav::PropCollider* rock_col = &kRockCol;
+            unav::build_zone_blockers(*rz, w_rock,
+                [](void* ctx, const std::string& prefab) -> const unav::PropCollider* {
+                    const auto* c = static_cast<const unav::PropCollider*>(ctx);
+                    return prefab == "boulder01" ? c : nullptr;
+                }, const_cast<void*>(static_cast<const void*>(rock_col)));
+            // Луч выстрела (плоский y=1.0) насквозь (0..6): камень
+            // в (3,0) высотой 1.49 м обязан перехватить. Скобки-
+            // конструкторы вместо C compound literals: MSVC C4576.
+            const b3RayResult hit = b3World_CastRayClosest(
+                w_rock.world(), b3Pos{0.0f, 1.0f, 0.0f},
+                b3Vec3{6.0f, 0.0f, 0.0f}, b3DefaultQueryFilter());
+            check(hit.hit, "boulder hull blocks the y=1.0 shot ray");
+            check(hit.hit && hit.point.y > 0.9f,
+                  "hit at ray height (hull is on the floor, not sunken)");
+            // Капсула игрока не проходит сквозь камень: спринт с
+            // запада (0,4,0) на +X; валун в 3 м, радиус 0.35+1.0.
+            // Сначала 1 с ОСЕДАНИЯ без ввода: спавн y=4 — капсула
+            // падает; без оседания она перелетает камень по воздуху
+            // (урок этого теста: поймано на x=26.69 сквозь валун).
+            unav::Player p;
+            check(p.init(w_rock, glm::vec3(0.0f, 4.0f, 0.0f)),
+                  "player body created (boulder)");
+            unav::InputState settle{};
+            const glm::vec3 fwd(0.0f, 0.0f, -1.0f);
+            const glm::vec3 right(1.0f, 0.0f, 0.0f);
+            for (int i = 0; i < 60; ++i) {
+                p.fixed_update(settle, w_rock, fwd, right, fwd, kDt);
+                w_rock.step(kDt, kSubSteps);
+            }
+            check(p.render_position().y < 1.0f, "capsule settled on floor");
+            unav::InputState in{};
+            in.held[static_cast<std::size_t>(unav::Action::Sprint)] = true;
+            in.held[static_cast<std::size_t>(unav::Action::MoveRight)] = true;
+            for (int i = 0; i < 240; ++i) {
+                p.fixed_update(in, w_rock, fwd, right, fwd, kDt);
+                w_rock.step(kDt, kSubSteps);
+            }
+            const glm::vec3 pos = p.render_position();
+            check(pos.x < 3.0f - 0.99f - 0.3f,
+                  "capsule stopped by the boulder (west side)");
+        }
+        std::filesystem::remove(rock_file);
+    }
+
     // 6) Периметр: спринт на юг (к +Z-стене поляны half=10).
     {
         unav::Player player;
