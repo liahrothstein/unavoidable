@@ -1,4 +1,4 @@
-// Этап 1→3: реализация сценического рендера. Ключевые решения:
+// Этап 1→7.2: реализация сценического рендера. Ключевые решения:
 //
 // 1. Один VBO на куб: 24 вершины (4 на грань, свои нормали/UV), 36 индексов.
 //    Земля — динамический квад по габариту зоны; шейдер и лейаут общие.
@@ -13,6 +13,14 @@
 //    Zone::update_visibility, зона знает позицию игрока каждый шаг) →
 //    стены South/East (камера с юго-востока) и крыша НЕ рисуются.
 //    Физика при этом видит всё — скрытие чисто рендерное.
+// 6. Этап 6: скелеты врагов/манекены и кости-дропы рисуются тем ЖЕ
+//    путём, что и пропы (draw_model_at: GLB + yaw + y_offset на пол);
+//    HP-полоски — мировые боксы над головой. Сет на кадр — set_*.
+// 7. Этап 7: unlit-программа (u_color-квады в ортокамере окна) — оверлей
+//    инвентаря И HUD-полоски HP/стамины.
+// 8. Этап 7.2: спрайт-программа (текстура+альфа) — 2D-иконки предметов
+//    лута в оверлее инвентаря; ХП-полоска над скелетом — и при НАВЕДЕНИИ
+//    курсора (ранее — только у раненого).
 
 #include "scene_render.h"
 
@@ -24,6 +32,8 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#include "stb_image.h"   // этап 7.2: PNG иконок лута (STB_IMAGE_IMPLEMENTATION — в glb_mesh.cpp)
+
 #include "zone.h"
 
 namespace unav {
@@ -31,6 +41,39 @@ namespace unav {
 namespace {
 
 // GL_* литералы: glcorearb.h включён через gl_loader.h, значения совпадают.
+
+// Этап 7.3: кость-дроп — череп ~30 см на полу. skull01 спаном ~1.9 м
+// (меряно по bounds ассета), scale 0.16 — фикс ревью-6 «череп огромный»,
+// потерянный в merge 7.1 (дроп рисовался в полный рост модели).
+constexpr float kDropScale = 0.16f;
+
+// Этап 7.3: 2D ХП-бар врага — СТИЛЬ HUD героя: те же цвета (фон/красное
+// заполнение), геометрия меньше под голову (у героя HP-полоса 260×16).
+// Якорь — НАД головой: модели врагов спаном ~1.98 м рисуются от центра
+// капсулы (draw_model_at, y_offset = −bounds_min.y), верх модели =
+// pos.y + 1.98; запас ~0.15 м держит полоску над черепом, не на нём
+// (первая версия 1.25 клала полоску ПРОВЕРХ черепа — поймано VLM-чеком).
+constexpr float kSkullBarW = 64.0f;
+constexpr float kSkullBarH = 8.0f;
+constexpr float kSkullBarAnchorY = 2.15f;
+constexpr glm::vec3 kSkullBarBg(0.12f, 0.08f, 0.07f);     // = фон HUD героя
+constexpr glm::vec3 kSkullBarFill(0.55f, 0.13f, 0.10f);  // = HP героя
+
+// Этап 7.4: тосты подбора. Плашка: фон — цвет HUD героя, слева цветовая
+// ПОЛУСКА предмета (подпись без текста — конвенция оверлея 7.1), иконка
+// 40×40 (спрайт 7.2), внизу бар стака — как в оверлее (тёплый песок).
+// Правый ВЕРХНИЙ угол: лево занято панелью инвентаря, левый низ — HUD.
+constexpr float kToastW = 240.0f;
+constexpr float kToastH = 56.0f;
+constexpr float kToastGap = 8.0f;    // между плашками
+constexpr float kToastRight = 28.0f;  // отступ от правого края окна
+constexpr float kToastTop = 28.0f;    // отступ от верхнего края окна
+constexpr float kToastStrip = 6.0f;    // цветовая полоска предмета
+constexpr float kToastBarX = 62.0f;   // бар стака: за иконкой
+constexpr float kToastBarW = 166.0f;  // 240 − 62 − 12 (правый инсет)
+constexpr glm::vec3 kToastBg(0.12f, 0.08f, 0.07f);       // = фон HUD героя
+constexpr glm::vec3 kToastBarBg(0.12f, 0.11f, 0.10f);    // = бар оверлея
+constexpr glm::vec3 kToastBarFill(0.78f, 0.70f, 0.52f);  // тёплый песок
 
 // Направление света: низкое «усталое» солнце из-за кадра — тёмный тон игры.
 // Нормализуется в шейдере.
@@ -41,52 +84,68 @@ constexpr glm::vec3 kFogColor = glm::vec3(0.07f, 0.06f, 0.05f);
 // Плотность тумана — по горизонтальной дистанции от центра взгляда.
 constexpr float kFogDensity = 0.025f;
 
-// HUD этапа 4 — шкала стамины. Flat-шейдер: NDC-квад, цвет — uniform;
-// ни света, ни тумана — HUD читается всегда, это UI, не мир.
-const char* kHudVertSrc = R"GLSL(#version 330 core
-layout(location = 0) in vec2 a_pos;    // NDC [0..1]-квад масштабирует u_model
-
-uniform mat3x2 u_model;                // xy-смещение + масштаб
-
+// Этап 7: unlit-шейдер UI-оверлея — только позиция и цвет (никакого света
+// и тумана: инвентарь должен читаться поверх сцены). Вершинный вход —
+// тот же a_pos, что у куба (атрибуты 1/2 включены, но программой не
+// читаются — это валидно в core profile).
+const char* kUiVertSrc = R"GLSL(#version 330 core
+layout(location = 0) in vec3 a_pos;
+uniform mat4 u_mvp;
 void main() {
-    gl_Position = vec4(u_model * vec3(a_pos, 1.0), 0.0, 1.0);
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
 }
 )GLSL";
-const char* kHudFragSrc = R"GLSL(#version 330 core
+
+const char* kUiFragSrc = R"GLSL(#version 330 core
 uniform vec3 u_color;
-
+uniform float u_alpha = 1.0;  // этап 7.4: fade тостов; default — прежние
+                              // непрозрачные квады (HUD/оверлей/ХП-бары)
 out vec4 frag_color;
-
 void main() {
-    frag_color = vec4(u_color, 1.0);
+    frag_color = vec4(u_color, u_alpha);
 }
 )GLSL";
-// Геометрия HUD-квада: pos2D [0..1]², 4 вершины + треугольники (0,1,2, 2,1,3).
-constexpr float kHudQuadVerts[] = {
-    0.0f, 0.0f,
-    1.0f, 0.0f,
-    0.0f, 1.0f,
-    1.0f, 1.0f,
+
+// Этап 7.2: спрайт-шейдер — квад с текстурой и АЛЬФОЙ (2D-иконки лута
+// в оверлее). UV прямые: PNG из stb_image не переворачиваем (первая
+// строка картинки = v=0 = верх экрана — вершины квада под y-вниз окна).
+const char* kSpriteVertSrc = R"GLSL(#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv;
+uniform mat4 u_mvp;
+out vec2 v_uv;
+void main() {
+    v_uv = a_uv;
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+}
+)GLSL";
+
+const char* kSpriteFragSrc = R"GLSL(#version 330 core
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec4 u_tint;
+out vec4 frag_color;
+void main() {
+    frag_color = texture(u_tex, v_uv) * u_tint;
+}
+)GLSL";
+
+// Квад спрайта: pos(3)+uv(2), центр в origin (модель translate+scale).
+const float kSpriteVerts[] = {
+    // x      y      z     u    v
+    -0.5f, -0.5f, 0.0f,  0.0f, 0.0f,   // левый-верх экрана
+     0.5f, -0.5f, 0.0f,  1.0f, 0.0f,   // правый-верх
+     0.5f,  0.5f, 0.0f,  1.0f, 1.0f,   // правый-низ
+    -0.5f,  0.5f, 0.0f,  0.0f, 1.0f,   // левый-низ
 };
-constexpr unsigned kHudQuadIndices[] = {0, 1, 2, 2, 1, 3};
-// Размеры полоски стамины в долях окна (ширина×высота). Тонкая плашка
-// в левом нижнем углу — как в Diablo-клонах: не перекрывает героя
-// (герой в центре), не мешает обзору.
-constexpr float kStaminaBarW = 0.22f;
-constexpr float kStaminaBarH = 0.018f;
-constexpr float kStaminaMarginX = 0.012f;
-constexpr float kStaminaMarginY = 0.024f;
-// Цвета: янтарная заливка «дыхания», тёмный фон-подложка; при
-// погашенном спринте заливка краснеет — игрок видит состояние
-// гистерезиса, не только уровень.
-constexpr glm::vec3 kStaminaFill(0.85f, 0.62f, 0.25f);
-constexpr glm::vec3 kStaminaFillLocked(0.75f, 0.22f, 0.14f);
-constexpr glm::vec3 kStaminaBack(0.10f, 0.09f, 0.08f);
-// Полоски HP скелетов (5.1): тёмно-красная заливка на почти-чёрной
-// подложке — читается на светлом полу и тёмном лесу, не спорит с
-// янтарной стаминой игрока.
-constexpr glm::vec3 kHpFill(0.62f, 0.16f, 0.10f);
-constexpr glm::vec3 kHpBack(0.05f, 0.05f, 0.05f);
+const unsigned kSpriteIndices[] = {0, 1, 2, 0, 2, 3};
+
+// Палитра оверлея: панель чуть светлее тумана, ячейки читаются на ней,
+// заблокированная сумка — темнее всего.
+constexpr glm::vec3 kUiPanelBg = glm::vec3(0.10f, 0.09f, 0.08f);
+constexpr glm::vec3 kUiCellEmpty = glm::vec3(0.17f, 0.16f, 0.14f);
+constexpr glm::vec3 kUiCellHover = glm::vec3(0.24f, 0.23f, 0.21f);
+constexpr glm::vec3 kUiCellLocked = glm::vec3(0.05f, 0.05f, 0.045f);
 
 const char* kVertSrc = R"GLSL(#version 330 core
 layout(location = 0) in vec3 a_pos;
@@ -194,6 +253,486 @@ const unsigned kBoxIndices[] = {
 
 }  // namespace
 
+// ── Этап 7: геометрия оверлея (общая с хит-тестом App) ─────────────────────
+
+void InvUiGeom::panel_rect(float* x, float* y, float* w, float* h) {
+    *x = margin_x - pad;
+    *y = margin_y - pad;
+    *w = (hands_x + cell + pad) - *x;
+    *h = (margin_y + grid_h + pad) - *y;
+}
+
+bool inv_slot_rect(const SlotRef& s, float* x, float* y, float* w, float* h) {
+    *w = InvUiGeom::cell;
+    *h = InvUiGeom::cell;
+    switch (s.area) {
+        case InvArea::Grid: {
+            if (s.index < 0 || s.index >= kInvGridSlots) {
+                return false;
+            }
+            const int cx = s.index % kInvGridW;
+            const int cy = s.index / kInvGridW;
+            *x = InvUiGeom::margin_x + cx * (InvUiGeom::cell + InvUiGeom::gap);
+            *y = InvUiGeom::margin_y + cy * (InvUiGeom::cell + InvUiGeom::gap);
+            return true;
+        }
+        case InvArea::Hands: {
+            if (s.index < 0 || s.index >= kInvHandSlots) {
+                return false;
+            }
+            *x = InvUiGeom::hands_x;
+            *y = InvUiGeom::margin_y + s.index * (InvUiGeom::cell + InvUiGeom::gap);
+            return true;
+        }
+        case InvArea::Bag: {
+            // Сумка — третьим рядом колонки (под обеими руками): рисуется
+            // «замком» до крафта сумки, но геометрия есть всегда.
+            *x = InvUiGeom::hands_x;
+            *y = InvUiGeom::margin_y +
+                 kInvHandSlots * (InvUiGeom::cell + InvUiGeom::gap);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool inv_slot_at(float mx, float my, const Inventory& inv, SlotRef* out) {
+    const auto inside = [&](const SlotRef& s) -> bool {
+        float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+        if (!inv_slot_rect(s, &x, &y, &w, &h)) {
+            return false;
+        }
+        return mx >= x && mx < x + w && my >= y && my < y + h;
+    };
+    // Сумка до крафта «не существует» — и для мыши тоже.
+    if (inv.bag_unlocked() && inside(SlotRef{InvArea::Bag, 0})) {
+        *out = SlotRef{InvArea::Bag, 0};
+        return true;
+    }
+    for (int h = 0; h < kInvHandSlots; ++h) {
+        if (inside(SlotRef{InvArea::Hands, h})) {
+            *out = SlotRef{InvArea::Hands, h};
+            return true;
+        }
+    }
+    for (int i = 0; i < kInvGridSlots; ++i) {
+        if (inside(SlotRef{InvArea::Grid, i})) {
+            *out = SlotRef{InvArea::Grid, i};
+            return true;
+        }
+    }
+    return false;
+}
+
+// ── Этап 7.2: выбор скелета под курсором ────────────────────────────────
+
+int pick_hovered_skeleton(const glm::mat4& proj_view, float mouse_x,
+                          float mouse_y, int win_w, int win_h,
+                          const glm::vec3* positions, int count,
+                          float radius_px) {
+    if (win_w <= 0 || win_h <= 0 || count <= 0 || radius_px <= 0.0f ||
+        positions == nullptr) {
+        return -1;
+    }
+    int best = -1;
+    float best_d2 = radius_px * radius_px;
+    for (int i = 0; i < count; ++i) {
+        // Грудь скелета (центр капсулы + 0.9): середина силуэта в кадре.
+        const glm::vec4 clip = proj_view * glm::vec4(
+            positions[i].x, positions[i].y + 0.9f, positions[i].z, 1.0f);
+        if (clip.w == 0.0f) {
+            continue;
+        }
+        const glm::vec2 ndc(clip.x / clip.w, clip.y / clip.w);
+        if (std::fabs(ndc.x) > 1.05f || std::fabs(ndc.y) > 1.05f) {
+            continue;   // центр за экраном — «под курсором» не бывает
+        }
+        // NDC → пиксели окна: y переворачиваем (GL — снизу-вверх, окно —
+        // сверху-вниз, как mouse_x/mouse_y из Input).
+        const float sx = (ndc.x * 0.5f + 0.5f) * static_cast<float>(win_w);
+        const float sy = (0.5f - ndc.y * 0.5f) * static_cast<float>(win_h);
+        const float dx = sx - mouse_x;
+        const float dy = sy - mouse_y;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
+    }
+    return best;
+}
+
+// ── Этап 7: UI-программа оверлея ────────────────────────────────────────
+
+bool SceneRender::init_ui_program() {
+    unsigned vs = compile_shader(GL_VERTEX_SHADER, kUiVertSrc);
+    if (vs == 0) return false;
+    unsigned fs = compile_shader(GL_FRAGMENT_SHADER, kUiFragSrc);
+    if (fs == 0) {
+        gl::DeleteShader(vs);
+        return false;
+    }
+    ui_program_ = gl::CreateProgram();
+    gl::AttachShader(ui_program_, vs);
+    gl::AttachShader(ui_program_, fs);
+    gl::LinkProgram(ui_program_);
+    gl::DeleteShader(vs);
+    gl::DeleteShader(fs);
+    int status = 0;
+    gl::GetProgramiv(ui_program_, GL_LINK_STATUS, &status);
+    if (status == 0) {
+        char log[1024];
+        gl::GetProgramInfoLog(ui_program_, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "unavoidable: ui program link error:\n%s\n", log);
+        return false;
+    }
+    u_ui_mvp_ = gl::GetUniformLocation(ui_program_, "u_mvp");
+    u_ui_color_ = gl::GetUniformLocation(ui_program_, "u_color");
+    u_ui_alpha_ = gl::GetUniformLocation(ui_program_, "u_alpha");
+    return true;
+}
+
+void SceneRender::draw_ui_quad(const glm::mat4& proj, float x, float y,
+                               float w, float h, const glm::vec3& color) {
+    // Куб VAO центр-ориентирован: квад = translate(центр) × scale(w, h, 1).
+    glm::mat4 model = glm::translate(
+        glm::mat4(1.0f), glm::vec3(x + w * 0.5f, y + h * 0.5f, 0.0f));
+    model = glm::scale(model, glm::vec3(w, h, 1.0f));
+    const glm::mat4 mvp = proj * model;
+    gl::UniformMatrix4fv(u_ui_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+    gl::Uniform3f(u_ui_color_, color.x, color.y, color.z);
+    gl::BindVertexArray(vao_);
+    gl::DrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_INT, nullptr);
+    gl::BindVertexArray(0);
+}
+
+void SceneRender::draw_ui_quad_alpha(const glm::mat4& proj, float x, float y,
+                                     float w, float h, const glm::vec3& color,
+                                     float alpha) {
+    // Этап 7.4: квад с альфой — тосты тают. u_alpha восстанавливаем в 1.0
+    // ПОСЛЕ КАЖДОГО вызова: uniform персистит в программе, забытый 0.3
+    // сделал бы полупрозрачными HUD/оверлей (draw_ui_quad его не ставит).
+    if (u_ui_alpha_ >= 0) {
+        gl::Uniform1f(u_ui_alpha_, alpha);
+    }
+    draw_ui_quad(proj, x, y, w, h, color);
+    if (u_ui_alpha_ >= 0) {
+        gl::Uniform1f(u_ui_alpha_, 1.0f);
+    }
+}
+
+// ── Этап 7.2: спрайт-программа и 2D-иконки лута ──────────────────────────
+
+bool SceneRender::init_sprite_program() {
+    unsigned vs = compile_shader(GL_VERTEX_SHADER, kSpriteVertSrc);
+    if (vs == 0) return false;
+    unsigned fs = compile_shader(GL_FRAGMENT_SHADER, kSpriteFragSrc);
+    if (fs == 0) {
+        gl::DeleteShader(vs);
+        return false;
+    }
+    sprite_program_ = gl::CreateProgram();
+    gl::AttachShader(sprite_program_, vs);
+    gl::AttachShader(sprite_program_, fs);
+    gl::LinkProgram(sprite_program_);
+    gl::DeleteShader(vs);
+    gl::DeleteShader(fs);
+    int status = 0;
+    gl::GetProgramiv(sprite_program_, GL_LINK_STATUS, &status);
+    if (status == 0) {
+        char log[1024];
+        gl::GetProgramInfoLog(sprite_program_, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "unavoidable: sprite program link error:\n%s\n", log);
+        return false;
+    }
+    u_sprite_mvp_ = gl::GetUniformLocation(sprite_program_, "u_mvp");
+    u_sprite_tint_ = gl::GetUniformLocation(sprite_program_, "u_tint");
+    u_sprite_tex_ = gl::GetUniformLocation(sprite_program_, "u_tex");
+
+    // VAO квада спрайта: pos(3)+uv(2), stride 5 float (лейаут независим
+    // от куба — у квада свои вершины с нужной ориентацией UV).
+    gl::GenVertexArrays(1, &sprite_vao_);
+    gl::GenBuffers(1, &sprite_vbo_);
+    gl::GenBuffers(1, &sprite_ebo_);
+    gl::BindVertexArray(sprite_vao_);
+    gl::BindBuffer(GL_ARRAY_BUFFER, sprite_vbo_);
+    gl::BufferData(GL_ARRAY_BUFFER, sizeof(kSpriteVerts), kSpriteVerts,
+                   GL_STATIC_DRAW);
+    gl::BindBuffer(GL_ELEMENT_ARRAY_BUFFER, sprite_ebo_);
+    gl::BufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(kSpriteIndices),
+                   kSpriteIndices, GL_STATIC_DRAW);
+    gl::VertexAttribPointer(0, 3, GL_FLOAT, 0, 5 * sizeof(float),
+                            reinterpret_cast<const void*>(0));
+    gl::EnableVertexAttribArray(0);
+    gl::VertexAttribPointer(2, 2, GL_FLOAT, 0, 5 * sizeof(float),
+                            reinterpret_cast<const void*>(3 * sizeof(float)));
+    gl::EnableVertexAttribArray(2);
+    gl::BindVertexArray(0);
+
+    // Сэмплер всегда на юните 0 — текстуры биндятся перед вызовом.
+    gl::UseProgram(sprite_program_);
+    gl::Uniform1i(u_sprite_tex_, 0);
+    gl::UseProgram(0);
+    return true;
+}
+
+void SceneRender::draw_ui_sprite(const glm::mat4& proj, float x, float y,
+                                 float w, float h, unsigned tex,
+                                 const glm::vec4& tint) {
+    if (tex == 0) {
+        return;   // иконки нет: вызывающий рисует цветовой фолбэк
+    }
+    glm::mat4 model = glm::translate(
+        glm::mat4(1.0f), glm::vec3(x + w * 0.5f, y + h * 0.5f, 0.0f));
+    model = glm::scale(model, glm::vec3(w, h, 1.0f));
+    const glm::mat4 mvp = proj * model;
+    gl::UseProgram(sprite_program_);
+    // Спрайт с альфой: blending — только на время квада, остальной оверлей —
+    // непрозрачные unlit-квады этапа 7 (после вызова program сбрасываем,
+    // вызывающий включает свою обратно).
+    gl::Enable(GL_BLEND);
+    gl::BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    gl::UniformMatrix4fv(u_sprite_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+    gl::Uniform4f(u_sprite_tint_, tint.x, tint.y, tint.z, tint.w);
+    gl::ActiveTexture(GL_TEXTURE0);
+    gl::BindTexture(GL_TEXTURE_2D, tex);
+    gl::BindVertexArray(sprite_vao_);
+    gl::DrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
+    gl::BindVertexArray(0);
+    gl::BindTexture(GL_TEXTURE_2D, 0);
+    gl::Disable(GL_BLEND);
+    gl::UseProgram(0);
+}
+
+bool SceneRender::init_item_icons(const std::filesystem::path& assets_root) {
+    const std::filesystem::path dir = assets_root / "icons";
+    const int total = static_cast<int>(ItemId::Count) - 1;   // без None
+    int loaded = 0;
+    for (int i = 1; i <= total; ++i) {
+        const ItemDef& def = item_def(static_cast<ItemId>(i));
+        if (def.icon == nullptr || def.icon[0] == '\0') {
+            continue;
+        }
+        const std::filesystem::path path = dir / def.icon;
+        int w = 0, h = 0, comp = 0;
+        unsigned char* data = stbi_load(path.string().c_str(), &w, &h, &comp, 4);
+        if (data == nullptr) {
+            std::fprintf(stderr, "unavoidable: иконка не загрузилась: %s "
+                                "(цветовой фолбэк)\n", path.string().c_str());
+            continue;
+        }
+        unsigned tex = 0;
+        gl::GenTextures(1, &tex);
+        gl::BindTexture(GL_TEXTURE_2D, tex);
+        gl::TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+                       GL_UNSIGNED_BYTE, data);
+        gl::GenerateMipmap(GL_TEXTURE_2D);   // ячейка 68px < текстура 128px
+        gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                          GL_LINEAR_MIPMAP_LINEAR);
+        gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        gl::BindTexture(GL_TEXTURE_2D, 0);
+        stbi_image_free(data);
+        icon_tex_[i] = tex;
+        ++loaded;
+    }
+    std::printf("unavoidable: иконки предметов %d/%d\n", loaded, total);
+    return true;   // иконки НЕ критичны: нет файла — цветовой фолбэк
+}
+
+unsigned SceneRender::item_icon(ItemId id) const {
+    const int i = static_cast<int>(id);
+    if (i <= 0 || i >= static_cast<int>(ItemId::Count)) {
+        return 0;
+    }
+    return icon_tex_[i];
+}
+
+void SceneRender::draw_inventory_overlay(const Inventory& inv,
+                                         const ItemStack& cursor,
+                                         float mouse_x, float mouse_y,
+                                         std::size_t win_w, std::size_t win_h) {
+    if (win_w == 0 || win_h == 0) {
+        return;
+    }
+    // Ортокамера окна с y ВНИЗ: glm::ortho(0, w, h, 0) — переворачивает ось,
+    // координаты квадов совпадают с экранными (origin левый-верх).
+    const glm::mat4 proj = glm::ortho(0.0f, static_cast<float>(win_w),
+                                      static_cast<float>(win_h), 0.0f);
+
+    // Этап 7.2: инвентарь — 2D. Предмет в ячейке — PNG-иконка каталога
+    // (спрайт со сглаженной альфой) + бар заполнения стака внизу ячейки
+    // (текст количества — этап 9). Нет файла иконки — цветовой фолбэк
+    // этапа 7. Порядок: фоны/рамки (unlit) → иконки (sprite+blend) →
+    // бары (unlit): каждый вызов draw_ui_sprite сам включает/гасит blend.
+
+    // ── Проход 1: панель, фоны ячеек, рамки-ховеры, цветовые фолбэки ────
+    gl::UseProgram(ui_program_);
+    gl::Disable(GL_DEPTH_TEST);   // оверлей всегда поверх сцены
+
+    float px = 0.0f, py = 0.0f, pw = 0.0f, ph = 0.0f;
+    InvUiGeom::panel_rect(&px, &py, &pw, &ph);
+    draw_ui_quad(proj, px, py, pw, ph, kUiPanelBg);
+
+    const auto draw_slot = [&](const SlotRef& s) {
+        float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+        if (!inv_slot_rect(s, &x, &y, &w, &h)) {
+            return;
+        }
+        const bool hover = mouse_x >= x && mouse_x < x + w &&
+                           mouse_y >= y && mouse_y < y + h;
+        glm::vec3 color = kUiCellEmpty;
+        if (s.area == InvArea::Bag && !inv.bag_unlocked()) {
+            color = kUiCellLocked;
+        } else if (inv.slot_exists(s) && inv.slot(s).valid() &&
+                   item_icon(inv.slot(s).item) == 0) {
+            // Фолбэк без ассета: цвет каталога, стаки «полнее» = светлее
+            // (визуальный синоним количества — как в этапе 7).
+            const ItemStack& st = inv.slot(s);
+            const ItemDef& def = item_def(st.item);
+            const float fill = 0.55f + 0.45f * static_cast<float>(st.count) /
+                                      static_cast<float>(def.max_stack);
+            color = def.color * fill;
+        } else if (hover) {
+            color = kUiCellHover;
+        }
+        draw_ui_quad(proj, x, y, w, h, color);
+        // Рамка-подсветка ячейки под курсором.
+        if (hover) {
+            const float t = 6.0f;   // толщина рамки
+            draw_ui_quad(proj, x, y, w, t, kUiCellHover);
+            draw_ui_quad(proj, x, y + h - t, w, t, kUiCellHover);
+            draw_ui_quad(proj, x, y, t, h, kUiCellHover);
+            draw_ui_quad(proj, x + w - t, y, t, h, kUiCellHover);
+        }
+    };
+    for (int i = 0; i < kInvGridSlots; ++i) {
+        draw_slot(SlotRef{InvArea::Grid, i});
+    }
+    for (int h = 0; h < kInvHandSlots; ++h) {
+        draw_slot(SlotRef{InvArea::Hands, h});
+    }
+    draw_slot(SlotRef{InvArea::Bag, 0});   // до крафта — тёмная «замок»
+
+    // ── Проход 2: 2D-иконки предметов в ячейках ─────────────────────────
+    const auto draw_item_icon = [&](const SlotRef& s) {
+        float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+        if (!inv_slot_rect(s, &x, &y, &w, &h)) {
+            return;
+        }
+        const ItemStack& st = inv.slot(s);
+        if (st.valid()) {
+            draw_ui_sprite(proj, x + 6.0f, y + 6.0f, w - 12.0f, h - 12.0f,
+                           item_icon(st.item), glm::vec4(1.0f));
+        }
+    };
+    for (int i = 0; i < kInvGridSlots; ++i) {
+        draw_item_icon(SlotRef{InvArea::Grid, i});
+    }
+    for (int h = 0; h < kInvHandSlots; ++h) {
+        draw_item_icon(SlotRef{InvArea::Hands, h});
+    }
+    draw_item_icon(SlotRef{InvArea::Bag, 0});
+
+    // Стак «в руке мыши» — иконка у курсора, поверх всех ячеек (иконка,
+    // либо цветовой фолбэк этапа 7).
+    if (cursor.valid()) {
+        const unsigned tex = item_icon(cursor.item);
+        if (tex != 0) {
+            draw_ui_sprite(proj, mouse_x - InvUiGeom::cell * 0.5f,
+                           mouse_y - InvUiGeom::cell * 0.5f,
+                           InvUiGeom::cell, InvUiGeom::cell, tex,
+                           glm::vec4(1.0f));
+        } else {
+            gl::UseProgram(ui_program_);
+            const glm::vec3 c = item_def(cursor.item).color;
+            draw_ui_quad(proj, mouse_x - InvUiGeom::cell * 0.5f,
+                         mouse_y - InvUiGeom::cell * 0.5f,
+                         InvUiGeom::cell, InvUiGeom::cell, c);
+        }
+    }
+
+    // ── Проход 3: бары заполнения стаков (unlit) ─────────────────────────
+    gl::UseProgram(ui_program_);
+    const glm::vec3 kBarBg(0.12f, 0.11f, 0.10f);
+    const glm::vec3 kBarFill(0.78f, 0.70f, 0.52f);   // тёплый песок
+    const auto draw_stack_bar = [&](float x, float y, float w, float h,
+                                    const ItemStack& st) {
+        if (!st.valid()) {
+            return;
+        }
+        const ItemDef& def = item_def(st.item);
+        if (def.max_stack <= 1) {
+            return;   // оружие/книга не стакаются — бар не нужен
+        }
+        const float frac = glm::clamp(
+            static_cast<float>(st.count) / static_cast<float>(def.max_stack),
+            0.0f, 1.0f);
+        draw_ui_quad(proj, x, y, w, h, kBarBg);
+        draw_ui_quad(proj, x, y, w * frac, h, kBarFill);
+    };
+    const auto slot_bar = [&](const SlotRef& s) {
+        float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+        if (!inv_slot_rect(s, &x, &y, &w, &h)) {
+            return;
+        }
+        draw_stack_bar(x + 6.0f, y + h - 11.0f, w - 12.0f, 5.0f, inv.slot(s));
+    };
+    for (int i = 0; i < kInvGridSlots; ++i) {
+        slot_bar(SlotRef{InvArea::Grid, i});
+    }
+    for (int h = 0; h < kInvHandSlots; ++h) {
+        slot_bar(SlotRef{InvArea::Hands, h});
+    }
+    slot_bar(SlotRef{InvArea::Bag, 0});
+    if (cursor.valid()) {
+        draw_stack_bar(mouse_x - 22.0f, mouse_y + 34.0f, 44.0f, 4.0f, cursor);
+    }
+
+    gl::Enable(GL_DEPTH_TEST);
+    gl::UseProgram(0);
+}
+
+void SceneRender::draw_hud(float hp01, float stamina01, bool exhausted,
+                           std::size_t win_w, std::size_t win_h) {
+    // Этап 4+6: две полоски в левом нижнем углу (HP — над стаминой).
+    // Тот же unlit-квад, что и у оверлея инвентаря: без шрифтов (текст —
+    // этап 9), цвет = семантика (красное HP, жёлтая стамина, красная
+    // фаза «выдохся» — бак был в ноль, медленный реген).
+    if (win_w == 0 || win_h == 0) {
+        return;
+    }
+    const glm::mat4 proj = glm::ortho(0.0f, static_cast<float>(win_w),
+                                      static_cast<float>(win_h), 0.0f);
+    gl::UseProgram(ui_program_);
+    gl::Disable(GL_DEPTH_TEST);
+
+    const glm::vec3 kBg(0.12f, 0.08f, 0.07f);
+    const float x = 28.0f;
+
+    // HP: широкая полоса, заполнение — от левого края, доля hp01.
+    constexpr float kHpW = 260.0f;
+    constexpr float kHpH = 16.0f;
+    const float y_hp = static_cast<float>(win_h) - 48.0f;
+    draw_ui_quad(proj, x, y_hp, kHpW, kHpH, kBg);
+    draw_ui_quad(proj, x, y_hp, kHpW * glm::clamp(hp01, 0.0f, 1.0f), kHpH,
+                 glm::vec3(0.55f, 0.13f, 0.10f));
+
+    // Стамина: под HP (ближе к краю), ýже.
+    constexpr float kStW = 220.0f;
+    constexpr float kStH = 12.0f;
+    const float y_st = y_hp + kHpH + 8.0f;
+    draw_ui_quad(proj, x, y_st, kStW, kStH, kBg);
+    const glm::vec3 st_color = exhausted ? glm::vec3(0.70f, 0.20f, 0.15f)
+                                         : glm::vec3(0.85f, 0.70f, 0.28f);
+    draw_ui_quad(proj, x, y_st, kStW * glm::clamp(stamina01, 0.0f, 1.0f), kStH,
+                 st_color);
+
+    gl::Enable(GL_DEPTH_TEST);
+    gl::UseProgram(0);
+}
+
 unsigned SceneRender::compile_shader(unsigned type, const char* src) {
     unsigned shader = gl::CreateShader(type);
     gl::ShaderSource(shader, 1, &src, nullptr);
@@ -280,6 +819,20 @@ bool SceneRender::init(float aspect, const std::filesystem::path& assets_root,
     u_fog_color_ = gl::GetUniformLocation(program_, "u_fog_color");
     u_fog_density_ = gl::GetUniformLocation(program_, "u_fog_density");
 
+    // Этап 7: unlit-программа оверлея инвентаря (сцена уже без неё не
+    // целостна: инвентарь — часть контрольной точки этапа).
+    if (!init_ui_program()) {
+        return false;
+    }
+
+    // Этап 7.2: спрайт-программа и 2D-иконки лута из assets/icons.
+    // Спрайт обязателен (оверлей 2D — контрольная точка этапа), иконки —
+    // нет: нет файлов — ячейки рисуются цветами этапа 7.
+    if (!init_sprite_program()) {
+        return false;
+    }
+    init_item_icons(assets_root);
+
     // Кэш uniform'ов шейдера один раз: константные свет и туман зададим тут.
     gl::UseProgram(program_);
     gl::Uniform3f(u_light_dir_, kLightDir.x, kLightDir.y, kLightDir.z);
@@ -346,58 +899,21 @@ bool SceneRender::init(float aspect, const std::filesystem::path& assets_root,
 
     grid_tex_ = make_grid_texture();
 
-    // HUD этапа 4: flat-программа + VAO квада (pos2D, stride 8).
-    // Отдельный проход, а не u_tint в lit-шейдере: HUD — это UI, его
-    // не красят ни свет, ни туман, ни сетка-текстура.
-    {
-        const unsigned hud_vs = compile_shader(GL_VERTEX_SHADER, kHudVertSrc);
-        const unsigned hud_fs =
-            hud_vs != 0 ? compile_shader(GL_FRAGMENT_SHADER, kHudFragSrc) : 0;
-        if (hud_vs != 0 && hud_fs != 0) {
-            hud_program_ = gl::CreateProgram();
-            gl::AttachShader(hud_program_, hud_vs);
-            gl::AttachShader(hud_program_, hud_fs);
-            gl::LinkProgram(hud_program_);
-            u_hud_model_loc_ = gl::GetUniformLocation(hud_program_, "u_model");
-            u_hud_color_ = gl::GetUniformLocation(hud_program_, "u_color");
-        }
-        if (hud_vs != 0) gl::DeleteShader(hud_vs);
-        if (hud_fs != 0) gl::DeleteShader(hud_fs);
-        int hud_status = 0;
-        gl::GetProgramiv(hud_program_, GL_LINK_STATUS, &hud_status);
-        if (hud_status == 0) {
-            char log[1024];
-            gl::GetProgramInfoLog(hud_program_, sizeof(log), nullptr, log);
-            std::fprintf(stderr, "unavoidable: HUD program link error:\n%s\n", log);
-            hud_program_ = 0;   // сцена живёт без HUD-полоски
-        } else {
-            gl::GenVertexArrays(1, &hud_vao_);
-            gl::GenBuffers(1, &hud_vbo_);
-            gl::GenBuffers(1, &hud_ebo_);
-            gl::BindVertexArray(hud_vao_);
-            gl::BindBuffer(GL_ARRAY_BUFFER, hud_vbo_);
-            gl::BufferData(GL_ARRAY_BUFFER, sizeof(kHudQuadVerts), kHudQuadVerts,
-                           GL_STATIC_DRAW);
-            gl::BindBuffer(GL_ELEMENT_ARRAY_BUFFER, hud_ebo_);
-            gl::BufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(kHudQuadIndices),
-                           kHudQuadIndices, GL_STATIC_DRAW);
-            gl::VertexAttribPointer(0, 2, GL_FLOAT, 0, 2 * sizeof(float),
-                                    reinterpret_cast<const void*>(0));
-            gl::EnableVertexAttribArray(0);
-            gl::BindVertexArray(0);
-        }
-    }
-
     // Этап 3: пропы и лут из зоны (асфальт этапа 2 с его хардкод-таблицей
     // больше не нужен — расстановка живёт в zone_village.json).
-    assets_root_ = assets_root;
     if (zone != nullptr) {
         load_zone_props(*zone, assets_root);
     }
 
+    // Этап 6: модель кости-дропа (skull01). Не критична: файла нет —
+    // дроп рисуется боксом-заглушкой в draw_model_at.
+    drop_model_ = mesh_pool_.load_prefab(assets_root, "skull01");
+
     // Depth-тест обязателен: дома/герой/земля в одном кадре.
     gl::Enable(GL_DEPTH_TEST);
     gl::DepthFunc(GL_LESS);
+
+    assets_root_ = assets_root;   // 3.2.2: kit_model грузит лениво позже
 
     camera_.init(aspect, glm::vec3(0.0f, 0.0f, 0.0f));
     std::printf("unavoidable: scene render ready (program=%u, grid_tex=%u)\n",
@@ -425,20 +941,30 @@ void SceneRender::shutdown() {
         gl::DeleteBuffers(1, &ebo_);
         vao_ = vbo_ = ebo_ = 0;
     }
-    // HUD этапа 4: тот же джентльменский клинап.
-    if (hud_vao_ != 0) {
-        gl::DeleteVertexArrays(1, &hud_vao_);
-        gl::DeleteBuffers(1, &hud_vbo_);
-        gl::DeleteBuffers(1, &hud_ebo_);
-        hud_vao_ = hud_vbo_ = hud_ebo_ = 0;
-    }
-    if (hud_program_ != 0) {
-        gl::DeleteProgram(hud_program_);
-        hud_program_ = 0;
-    }
     if (program_ != 0) {
         gl::DeleteProgram(program_);
         program_ = 0;
+    }
+    if (ui_program_ != 0) {
+        gl::DeleteProgram(ui_program_);
+        ui_program_ = 0;
+    }
+    // Этап 7.2: спрайт-конвейер иконок.
+    if (sprite_vao_ != 0) {
+        gl::DeleteVertexArrays(1, &sprite_vao_);
+        gl::DeleteBuffers(1, &sprite_vbo_);
+        gl::DeleteBuffers(1, &sprite_ebo_);
+        sprite_vao_ = sprite_vbo_ = sprite_ebo_ = 0;
+    }
+    if (sprite_program_ != 0) {
+        gl::DeleteProgram(sprite_program_);
+        sprite_program_ = 0;
+    }
+    for (unsigned& t : icon_tex_) {
+        if (t != 0) {
+            gl::DeleteTextures(1, &t);
+            t = 0;
+        }
     }
 }
 
@@ -456,15 +982,15 @@ bool SceneRender::load_zone_props(const Zone& zone,
                                   const std::filesystem::path& assets_root) {
     std::size_t loaded = 0;
     std::size_t wanted = 0;
-    // Пропы и лут — один список отрисовки (лут визуально тот же GLB;
-    // интерактивные точки лута появятся на этапе 7).
+    // Пропы и точки лута — один список отрисовки (лут визуально тот же GLB;
+    // интерактив и роллы — LootRun этапа 7, рендер про них не знает).
     std::vector<ZoneProp> all;
     all.reserve(zone.props().size() + zone.loot().size());
     for (const ZoneProp& p : zone.props()) {
         all.push_back(p);
     }
-    for (const ZoneProp& p : zone.loot()) {
-        all.push_back(p);
+    for (const LootPoint& p : zone.loot()) {
+        all.push_back(ZoneProp{p.prefab, p.pos, p.yaw});
     }
 
     for (const ZoneProp& zp : all) {
@@ -477,6 +1003,7 @@ bool SceneRender::load_zone_props(const Zone& zone,
         prop.model = model;
         prop.position = zp.pos;
         prop.yaw = zp.yaw;
+        prop.scale = zp.scale;   // gdd2 §2.4: per-instance масштаб
         // Модели конвейера origin-центрированы (min_y ≈ −H/2): ставим на пол.
         prop.y_offset = -model->bounds_min.y;
         props_.push_back(prop);
@@ -491,65 +1018,85 @@ void SceneRender::draw_props() {
         return;
     }
     for (const Prop& prop : props_) {
-        glm::mat4 model = glm::translate(glm::mat4(1.0f), prop.position);
-        model = glm::rotate(model, glm::radians(prop.yaw), glm::vec3(0, 1, 0));
-        // y_offset ставит origin-центрированную модель на пол: translate по Y
-        // ПОСЛЕ rotate — поворот вокруг своего центра не поднимает пол.
-        model = glm::translate(model, glm::vec3(0.0f, prop.y_offset, 0.0f));
-        const glm::mat4 mvp = camera_.projection() * camera_.view() * model;
-        gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
-        gl::UniformMatrix4fv(u_model_, 1, GL_FALSE, glm::value_ptr(model));
-        for (const GlbModelPart& part : prop.model->parts) {
-            if (part.texture != 0) {
-                gl::BindTexture(GL_TEXTURE_2D, part.texture);
-                gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
-            } else {
-                gl::BindTexture(GL_TEXTURE_2D, grid_tex_);
-                // baseColorFactor как тинт: без текстуры albedo = белый 1×1
-                // был бы невыносимо ярким.
-                gl::Uniform3f(u_tint_, part.base_color[0], part.base_color[1],
-                              part.base_color[2]);
-            }
-            gl::BindVertexArray(part.vao);
-            gl::DrawElements(GL_TRIANGLES, static_cast<int>(part.index_count),
-                             GL_UNSIGNED_INT, nullptr);
-            gl::BindVertexArray(0);
-        }
+        draw_model_at(prop.model, prop.position, prop.yaw,
+                      glm::vec3(0.8f, 0.75f, 0.7f), prop.scale);
     }
     gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
 }
 
-// ── Этап 3.1: дома — боксы стен/крыш, скрытие по перекрытию ────────────────
+// ── Этап 6/7.1: скелеты, дропы, подсветка лута, HP-полоски ─────────────────
 
-void SceneRender::draw_zone_houses(const Zone& zone) {
-    for (const ZoneHouse& house : zone.houses()) {
-        for (const ZoneWall& wall : house.walls) {
-            draw_wall_box(wall, house.wall_color, house.roof_color);
-        }
+void SceneRender::set_skeletons(const Skeleton* skeletons, const float* hp01,
+                                const bool* alive, int count,
+                                int hovered_index) {
+    skeletons_.clear();
+    skeletons_.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        SkeletonSlot s;
+        s.model = skeletons[i].model;
+        s.position = skeletons[i].position;
+        s.yaw = skeletons[i].yaw;
+        s.hp01 = hp01[i];
+        s.alive = alive[i];
+        s.hovered = (i == hovered_index);   // этап 7.2: курсор на скелете
+        skeletons_.push_back(s);
     }
 }
 
-// Бокс одной стены (фолбэк без кита): скрытая → тёмный стаб 0.5 м,
-// крыша скрыта целиком; обычная — бокс с тинтом цвета стены/крыши.
-void SceneRender::draw_wall_box(const ZoneWall& wall, const glm::vec3& wall_tint,
-                                const glm::vec3& roof_tint) {
-    if (wall.hidden) {
-        if (wall.is_roof) {
-            return;
-        }
-        glm::mat4 model = glm::translate(glm::mat4(1.0f),
-            glm::vec3(wall.center.x, kStubHeight / 2.0f, wall.center.z));
-        model = glm::rotate(model, glm::radians(wall.yaw), glm::vec3(0, 1, 0));
-        model = glm::scale(model,
-            glm::vec3(wall.half.x * 2.0f, kStubHeight,
-                      wall.half.z * 2.0f));
-        draw_box_tinted(model, wall_tint);
+void SceneRender::set_drops(const glm::vec3* positions, int count) {
+    drops_.assign(positions, positions + count);
+}
+
+void SceneRender::set_loot_hint(const glm::vec3* pos) {
+    loot_hint_set_ = pos != nullptr;
+    if (pos != nullptr) {
+        loot_hint_ = *pos;
+    }
+}
+
+void SceneRender::draw_model_at(const GlbModel* model, const glm::vec3& pos,
+                                float yaw, const glm::vec3& fallback_tint,
+                                float scale, const glm::vec3& texture_tint) {
+    // Ассета нет — бокс-заглушка (силуэт капсулы): сцена читается и без
+    // GLB, враг «на месте» хотя бы тенью/полоской.
+    if (model == nullptr || model->parts.empty()) {
+        glm::mat4 box = glm::translate(glm::mat4(1.0f), pos);
+        box = glm::scale(box, glm::vec3(0.7f, 1.7f, 0.7f) * scale);
+        draw_box_tinted(box, fallback_tint);
         return;
     }
-    glm::mat4 model = glm::translate(glm::mat4(1.0f), wall.center);
-    model = glm::rotate(model, glm::radians(wall.yaw), glm::vec3(0, 1, 0));
-    model = glm::scale(model, wall.half * 2.0f);
-    draw_box_tinted(model, wall.is_roof ? roof_tint : wall_tint);
+    glm::mat4 mat = glm::translate(glm::mat4(1.0f), pos);
+    mat = glm::rotate(mat, glm::radians(yaw), glm::vec3(0, 1, 0));
+    if (scale != 1.0f) {
+        mat = glm::scale(mat, glm::vec3(scale));   // gdd2 §2.4: per-instance
+    }
+    // y_offset ставит origin-центрированную модель на пол: translate по Y
+    // ПОСЛЕ rotate/scale — поворот вокруг центра пол не поднимает.
+    mat = glm::translate(mat, glm::vec3(0.0f, -model->bounds_min.y, 0.0f));
+    const glm::mat4 mvp = camera_.projection() * camera_.view() * mat;
+    gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
+    gl::UniformMatrix4fv(u_model_, 1, GL_FALSE, glm::value_ptr(mat));
+    for (const GlbModelPart& part : model->parts) {
+        if (part.texture != 0) {
+            gl::BindTexture(GL_TEXTURE_2D, part.texture);
+            // Этап 7.3: texture_tint — множитель альбедо текстурованной
+            // модели (для «сигнальных» поверхностей: кость-дроп); по
+            // умолчанию 1 — прежнее поведение пропов/скелетов.
+            gl::Uniform3f(u_tint_, texture_tint.x, texture_tint.y,
+                          texture_tint.z);
+        } else {
+            gl::BindTexture(GL_TEXTURE_2D, grid_tex_);
+            // baseColorFactor как тинт: без текстуры albedo = белый 1×1
+            // был бы невыносимо ярким.
+            gl::Uniform3f(u_tint_, part.base_color[0], part.base_color[1],
+                          part.base_color[2]);
+        }
+        gl::BindVertexArray(part.vao);
+        gl::DrawElements(GL_TRIANGLES, static_cast<int>(part.index_count),
+                         GL_UNSIGNED_INT, nullptr);
+        gl::BindVertexArray(0);
+    }
+    gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
 }
 
 // ── Кит зданий (3.2.2): GLB-модули вместо боксов ───────────────────────────
@@ -568,7 +1115,7 @@ const GlbModel* SceneRender::kit_model(const std::string& prefab) {
 // Отрисовка одного GLB-модуля кита на позиции ZoneProp: translate →
 // rotate(yaw) → scale → Y-подъём (модели origin-центрированы, пол меша
 // ниже origin на |bounds_min.y| — стабы имеют пол на −0.72 ед.).
-// Метод класса: нужен camera_/uniform-кэш.
+// Метод класса: нужны camera_/uniform-кэш.
 void SceneRender::draw_kit_module(const GlbModel* model, const ZoneProp& p) {
     glm::mat4 model_m = glm::translate(glm::mat4(1.0f), p.pos);
     model_m = glm::rotate(model_m, glm::radians(p.yaw), glm::vec3(0, 1, 0));
@@ -617,7 +1164,7 @@ void SceneRender::draw_house_kit(const ZoneHouse& house) {
                 model = glm::rotate(model, glm::radians(p.yaw), glm::vec3(0, 1, 0));
                 model = glm::scale(model, glm::vec3(
                     1.99f * p.scale, kStubHeight, 0.3f * p.scale));
-                draw_box_tinted(model, house.wall_color);
+                draw_box_tinted(model, glm::vec3(0.16f, 0.14f, 0.12f));
             }
             continue;
         }
@@ -627,6 +1174,192 @@ void SceneRender::draw_house_kit(const ZoneHouse& house) {
         }
     }
     gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
+}
+
+// Бокс одной стены (фолбэк без кита): скрытая → тёмный стаб 0.5 м,
+// крыша скрыта целиком; обычная — бокс с тинтом цвета стены/крыши.
+void SceneRender::draw_wall_box(const ZoneWall& wall, const glm::vec3& wall_tint,
+                                const glm::vec3& roof_tint) {
+    if (wall.hidden) {
+        if (wall.is_roof) {
+            return;
+        }
+        glm::mat4 model = glm::translate(glm::mat4(1.0f),
+            glm::vec3(wall.center.x, kStubHeight / 2.0f, wall.center.z));
+        model = glm::rotate(model, glm::radians(wall.yaw), glm::vec3(0, 1, 0));
+        model = glm::scale(model,
+            glm::vec3(wall.half.x * 2.0f, kStubHeight,
+                      wall.half.z * 2.0f));
+        draw_box_tinted(model, wall_tint);
+        return;
+    }
+    glm::mat4 model = glm::translate(glm::mat4(1.0f), wall.center);
+    model = glm::rotate(model, glm::radians(wall.yaw), glm::vec3(0, 1, 0));
+    model = glm::scale(model, wall.half * 2.0f);
+    draw_box_tinted(model, wall.is_roof ? roof_tint : wall_tint);
+}
+
+void SceneRender::draw_skeleton_hp(std::size_t win_w, std::size_t win_h) {
+    // Этап 7.3 (запрос юзера: «хп бар врагов должен быть такой же как у
+    // игрока»): прежние МИРОВЫЕ боксы над головой шли через lit-шейдер с
+    // сеткой-альбедо — полоска выглядела чужеродной на фоне чистых 2D
+// полосок героя. Теперь — тот же путь (ui_program_, unlit-квад, те же
+// цвета, заполнение от левого края), якорь проецируется в экран. Пройти
+// может и скелет ЗА стеной (полоска рисуется поверх) — как и в 7.2,
+// MVP-допущение; лечится рейкастом видимости в 8+.
+    if (win_w == 0 || win_h == 0 || skeletons_.empty()) {
+        return;
+    }
+    const glm::mat4 pv = camera_.projection() * camera_.view();
+    const glm::mat4 proj = glm::ortho(0.0f, static_cast<float>(win_w),
+                                      static_cast<float>(win_h), 0.0f);
+    gl::UseProgram(ui_program_);
+    gl::Disable(GL_DEPTH_TEST);
+    for (const SkeletonSlot& s : skeletons_) {
+        // Видимость — правило 7.2: наведённый курсором всегда (даже
+        // здоровый), раненый и без наведения (состояние боя важнее
+        // чистоты кадра).
+        if (!s.alive || !(s.hovered || s.hp01 < 0.999f)) {
+            continue;
+        }
+        const glm::vec4 clip = pv * glm::vec4(
+            s.position.x, s.position.y + kSkullBarAnchorY, s.position.z, 1.0f);
+        if (clip.w == 0.0f) {
+            continue;
+        }
+        const glm::vec2 ndc(clip.x / clip.w, clip.y / clip.w);
+        if (std::fabs(ndc.x) > 1.0f || std::fabs(ndc.y) > 1.0f) {
+            continue;   // якорь за экраном — полоску не вешаем
+        }
+        // NDC → пиксели окна, y переворачиваем (GL снизу-вверх, окно —
+        // сверху-вниз; как в pick_hovered_skeleton).
+        const float sx = (ndc.x * 0.5f + 0.5f) * static_cast<float>(win_w);
+        const float sy = (0.5f - ndc.y * 0.5f) * static_cast<float>(win_h);
+        const float hp = glm::clamp(s.hp01, 0.0f, 1.0f);
+        draw_ui_quad(proj, sx - kSkullBarW * 0.5f, sy, kSkullBarW, kSkullBarH,
+                     kSkullBarBg);
+        if (hp > 0.0f) {
+            draw_ui_quad(proj, sx - kSkullBarW * 0.5f, sy, kSkullBarW * hp,
+                         kSkullBarH, kSkullBarFill);
+        }
+    }
+    gl::Enable(GL_DEPTH_TEST);
+    gl::UseProgram(0);
+}
+
+// ── Этап 7.4: тосты подбора ─────────────────────────────────────────────
+
+void SceneRender::draw_pickup_toasts(const PickupFeed& feed,
+                                     std::size_t win_w, std::size_t win_h) {
+    // Плашки в ПРАВОМ ВЕРХНЕМ углу (лево — панель инвентаря, левый низ —
+    // HUD героя), стопкой вниз: СЛОТ 0 — новейший тост (самое видное место).
+    // Слои кадра: сцена → HUD → тосты → инвентарь-оверлей (модальная
+    // панель поверх всего — вызывается App'ом до draw_inventory_overlay).
+    if (win_w == 0 || win_h == 0 || feed.size() == 0) {
+        return;
+    }
+    const glm::mat4 proj = glm::ortho(0.0f, static_cast<float>(win_w),
+                                      static_cast<float>(win_h), 0.0f);
+    gl::UseProgram(ui_program_);
+    gl::Disable(GL_DEPTH_TEST);
+    // Полупрозрачные квады: blending на весь проход. draw_ui_sprite гасит
+    // его на время иконки (7.2) — после спрайта включаем обратно.
+    gl::Enable(GL_BLEND);
+    gl::BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    const float x0 = static_cast<float>(win_w) - kToastRight - kToastW;
+
+    // Проход 1: фоны, цветовые полоски, бары стаков (unlit-квады с альфой).
+    for (int slot = 0; slot < feed.size(); ++slot) {
+        // Новейший — в КОНЦЕ ленты (push_back), рисуем его верхним слотом.
+        const PickupToast& t = feed.at(feed.size() - 1 - slot);
+        const float a = PickupFeed::alpha_for(t.age);
+        if (a <= 0.0f) {
+            continue;   // родился только что (fade-in с нуля) — пропускаем
+        }
+        const float y = kToastTop + slot * (kToastH + kToastGap);
+        const ItemDef& def = item_def(t.item);
+        draw_ui_quad_alpha(proj, x0, y, kToastW, kToastH, kToastBg, a);
+        draw_ui_quad_alpha(proj, x0, y, kToastStrip, kToastH, def.color, a);
+        // Бар стака — «сколько набрано» без текста (конвенция оверлея);
+        // оружие/книга (max_stack 1) без бара, как в инвентаре.
+        if (def.max_stack > 1) {
+            const float frac = glm::clamp(
+                static_cast<float>(t.count) / static_cast<float>(def.max_stack),
+                0.0f, 1.0f);
+            draw_ui_quad_alpha(proj, x0 + kToastBarX, y + kToastH - 14.0f,
+                               kToastBarW, 6.0f, kToastBarBg, a);
+            draw_ui_quad_alpha(proj, x0 + kToastBarX, y + kToastH - 14.0f,
+                               kToastBarW * frac, 6.0f, kToastBarFill, a);
+        }
+    }
+
+    // Проход 2: иконки предметов (спрайт 7.2; нет файла — цветовой фолбэк
+    // этапа 7). Альфа тоста — в RGBA-тинте спрайта.
+    for (int slot = 0; slot < feed.size(); ++slot) {
+        const PickupToast& t = feed.at(feed.size() - 1 - slot);
+        const float a = PickupFeed::alpha_for(t.age);
+        if (a <= 0.0f) {
+            continue;
+        }
+        const float y = kToastTop + slot * (kToastH + kToastGap);
+        const ItemDef& def = item_def(t.item);
+        const unsigned tex = item_icon(t.item);
+        if (tex != 0) {
+            draw_ui_sprite(proj, x0 + 14.0f, y + 8.0f, 40.0f, 40.0f, tex,
+                           glm::vec4(1.0f, 1.0f, 1.0f, a));
+            // Спрайт погасил blending и программу — возвращаем для
+            // следующих quad-ов прохода (как в оверлее инвентаря).
+            gl::Enable(GL_BLEND);
+            gl::BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            gl::UseProgram(ui_program_);
+        } else {
+            draw_ui_quad_alpha(proj, x0 + 14.0f, y + 8.0f, 40.0f, 40.0f,
+                               def.color, a);
+        }
+    }
+
+    gl::Disable(GL_BLEND);
+    gl::Enable(GL_DEPTH_TEST);
+    gl::UseProgram(0);
+}
+
+// ── Этап 3.1: дома — боксы стен/крыш, скрытие по перекрытию ────────────────
+
+void SceneRender::draw_zone_houses(const Zone& zone) {
+    for (const ZoneHouse& house : zone.houses()) {
+        for (const ZoneWall& wall : house.walls) {
+            // Diablo-скрытие по перекрытию (ревью 3.1): стена между
+            // камерой и героем перекрывает героя → вместо стены СТАБ
+            // высотой kStubHeight — периметр здания читается, интерьер
+            // и герой видны. Крыша при перекрытии не рисуется вовсе
+            // (стаб крыши не имеет смысла: она сверху). Физика НЕ
+            // меняется: коллизии/рейкасты видят все стены (план §5.2).
+            if (wall.hidden) {
+                if (wall.is_roof) {
+                    continue;
+                }
+                // Стаб: тот же бокс, прижатый к полу, рост kStubHeight.
+                glm::mat4 model = glm::translate(glm::mat4(1.0f),
+                    glm::vec3(wall.center.x, kStubHeight / 2.0f,
+                              wall.center.z));
+                model = glm::rotate(model, glm::radians(wall.yaw),
+                                    glm::vec3(0, 1, 0));
+                model = glm::scale(model,
+                    glm::vec3(wall.half.x * 2.0f, kStubHeight,
+                              wall.half.z * 2.0f));
+                draw_box_tinted(model, house.wall_color);
+                continue;
+            }
+            // Куб (полуразмер 0.5) → габариты стены через scale.
+            glm::mat4 model = glm::translate(glm::mat4(1.0f), wall.center);
+            model = glm::rotate(model, glm::radians(wall.yaw), glm::vec3(0, 1, 0));
+            model = glm::scale(model, wall.half * 2.0f);
+            const glm::vec3& tint = wall.is_roof ? house.roof_color
+                                                 : house.wall_color;
+            draw_box_tinted(model, tint);
+        }
+    }
 }
 
 // ── Кадр ────────────────────────────────────────────────────────────────────
@@ -653,115 +1386,7 @@ void SceneRender::draw_box_tinted(const glm::mat4& model, const glm::vec3& tint)
     gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);   // сброс для следующей геометрии
 }
 
-// Этап 5.1: скелеты-манекены. Сет App кладёт список на кадр (позиции из
-// физики, yaw — лицом к игроку), draw() рисует их после пропов, до героя.
-// Боксы-этап-5 рисовались ДО draw() — glClear затирал (юзер: «нету
-// манекенов»); теперь честно внутри кадра. HP-массивы копируются сюда же
-// для полосок.
-void SceneRender::set_skeletons(const Skeleton* skels, const float* hp01,
-                                const bool* alive, int count,
-                                const glm::vec3& focus) {
-    skeletons_.clear();
-    hp_positions_.clear();
-    hp_values01_.clear();
-    hp_alive_.clear();
-    hp_focus_ = focus;
-    for (int i = 0; i < count; ++i) {
-        skeletons_.push_back(skels[i]);
-        hp_positions_.push_back(skels[i].position);
-        hp_values01_.push_back(hp01 != nullptr ? hp01[i] : 1.0f);
-        hp_alive_.push_back(alive != nullptr ? (alive[i] ? 1 : 0) : 1);
-    }
-}
-
-void SceneRender::draw_skeletons() {
-    for (const Skeleton& s : skeletons_) {
-        if (s.model == nullptr) {
-            continue;   // модель не загрузилась — рисуем ничего
-        }
-        glm::mat4 model = glm::translate(glm::mat4(1.0f), s.position);
-        model = glm::rotate(model, glm::radians(s.yaw), glm::vec3(0.0f, 1.0f, 0.0f));
-        // Модели конвейера origin-центрированы: ставим на пол (низ
-        // капсулы = position.y − 0.85; модель поднята на bounds_min).
-        model = glm::translate(model, glm::vec3(0.0f, -s.model->bounds_min.y - 0.85f, 0.0f));
-        const glm::mat4 mvp = camera_.projection() * camera_.view() * model;
-        gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
-        gl::UniformMatrix4fv(u_model_, 1, GL_FALSE, glm::value_ptr(model));
-        for (const GlbModelPart& part : s.model->parts) {
-            if (part.texture != 0) {
-                gl::BindTexture(GL_TEXTURE_2D, part.texture);
-                gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
-            } else {
-                gl::BindTexture(GL_TEXTURE_2D, grid_tex_);
-                gl::Uniform3f(u_tint_, part.base_color[0], part.base_color[1],
-                              part.base_color[2]);
-            }
-            gl::BindVertexArray(part.vao);
-            gl::DrawElements(GL_TRIANGLES, static_cast<int>(part.index_count),
-                             GL_UNSIGNED_INT, nullptr);
-            gl::BindVertexArray(0);
-        }
-    }
-    gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
-}
-
-// Мир → NDC: view*proj (столбцовый GLM: proj * view * vec). Ортокамера —
-// w=1, деления нет; за дальней плоскостью NDC-поза бессмысленна, но
-// полоски у нас в кадре (скелеты у спавна).
-glm::vec3 SceneRender::world_to_ndc(const glm::vec3& world) const {
-    const glm::vec4 clip = camera_.projection() * camera_.view()
-                            * glm::vec4(world, 1.0f);
-    return glm::vec3(clip.x, clip.y, clip.z);
-}
-
-// Полоски HP над скелетами: тёмная подложка + красная заливка доли.
-// Размер — в ДОЛЯХ ЭКРАНА (как стамина): на 1600×900 полоска 0.04 ширины
-// = 64 px — читается на изометрии, не мешает обзору.
-// Этап 6 (ревью: «полоска хп только при наведении курсора»): рисуем
-// ТОЛЬКО скелета в kFocusRadius от точки пола под курсором — всех сразу
-// не пестрим; NaN в Y фокуса (мышь вне пола) = ни одной полоски.
-void SceneRender::draw_health_bars(const glm::vec3* world_pos, const float* hp01,
-                                    const bool* alive, int count) {
-    if (count <= 0 || world_pos == nullptr || hp01 == nullptr) {
-        return;
-    }
-    const bool focus_valid =
-        !std::isnan(hp_focus_.y) && !std::isinf(hp_focus_.y);
-    if (!focus_valid) {
-        return;   // курсор вне пола — полосок нет
-    }
-    gl::UseProgram(hud_program_);
-    const glm::vec2 bar_size(0.040f, 0.007f);   // ~64×12 px на 1600×900
-    for (int i = 0; i < count; ++i) {
-        // Наведение: расстояние XZ от курсора до скелета ≤ радиуса.
-        const glm::vec2 to_skel(world_pos[i].x - hp_focus_.x,
-                                world_pos[i].z - hp_focus_.z);
-        if (glm::length(to_skel) > kFocusRadius) {
-            continue;   // не под курсором — полоски нет
-        }
-        // Над головой: центр тела + рост (1.7 м) + зазор.
-        const glm::vec3 head = world_pos[i] + glm::vec3(0.0f, 1.95f, 0.0f);
-        const glm::vec3 ndc = world_to_ndc(head);
-        if (ndc.x < -1.2f || ndc.x > 1.2f || ndc.y < -1.2f || ndc.y > 1.2f) {
-            continue;   // скелет за краем экрана
-        }
-        // NDC → оконные доли [0..1] (draw_hud_quad ждёт их).
-        const float cx = 0.5f * ndc.x + 0.5f;
-        const float cy = 0.5f * ndc.y + 0.5f;
-        const glm::vec2 corner(cx - bar_size.x * 0.5f, cy);
-        // Подложка видна всегда (труп = «пустая» полоска).
-        draw_hud_quad(corner, bar_size, kHpBack);
-        const bool dead = alive != nullptr && !alive[i];
-        if (!dead && hp01[i] > 0.0f) {
-            draw_hud_quad(corner, glm::vec2(bar_size.x * hp01[i], bar_size.y),
-                          kHpFill);
-        }
-    }
-    gl::UseProgram(0);
-}
-
-void SceneRender::draw(const glm::mat4& hero_matrix, const Zone* zone,
-                       float stamina01, bool exhausted, float hero_hp01) {
+void SceneRender::draw(const glm::mat4& hero_matrix, const Zone* zone) {
     // Фон = цвет тумана: сцена растворяется в «выжженный лес» бесшовно.
     gl::ClearColor(kFogColor.x, kFogColor.y, kFogColor.z, 1.0f);
     gl::Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -803,175 +1428,53 @@ void SceneRender::draw(const glm::mat4& hero_matrix, const Zone* zone,
         }
     }
 
-    // Пропы/лут зоны, затем скелеты-манекены и герой (после пропов —
-    // поверх в depth-порядке).
+    // Пропы/лут зоны, затем герой (рисуем после — поверх в depth-порядке).
     draw_props();
-    draw_skeletons();
-    // Этап 6: транзиентные пропы кадра (дроп-кости) — после скелетов.
-    draw_transient_props();
+
+    // Дропы-кости (этап 6 → 7.3): череп ~30 см НА полу. Фикс ревью-6,
+    // потерянный в merge 7.1: тогда кость рисовалась scale 1.0 по центру
+    // капсулы — «череп огромный». DepthMask(false): изо-луч к нижним
+    // вершинам «зарывается» под плоскость земли и depth-тест вырезает
+    // ВЕСЬ меш (диагноз ревью-6, CI-дифф с --kill-enemies) — кость
+    // рисуется поверх, заметность трофея важнее строгой глубины. Тинт 1.45
+    // (не 1.0 и не 2.0): при 1.0 кость тонет в тёмных плитках, при 2.0
+    // пересвет — глазницы/текстура вымываются в белое пятно (оба пойманы
+    // VLM-чеком кадров --kill-enemies); 1.45 — бледная кость с деталью.
+    gl::DepthMask(GL_FALSE);
+    gl::Disable(GL_DEPTH_TEST);
+    for (const glm::vec3& p : drops_) {
+        draw_model_at(drop_model_, glm::vec3(p.x, 0.0f, p.z), 0.0f,
+                      glm::vec3(1.45f, 1.40f, 1.20f), kDropScale,
+                      glm::vec3(1.45f, 1.40f, 1.20f));
+    }
+    gl::Enable(GL_DEPTH_TEST);
+    gl::DepthMask(GL_TRUE);
+
+    // Подсветка ближайшей обыскиваемой точки лута (этап 7.1): яркая
+    // «тарелка» на полу — «что E сейчас обыщет», без текста (HUD-9).
+    // Тинт > 1: lit-шейдер умножает его на сетку-альбедо (~0.2) и свет —
+    // «обычная» яркость 1.0 утонула бы в полу (замер пиксель-чеком).
+    if (loot_hint_set_) {
+        glm::mat4 plate = glm::translate(glm::mat4(1.0f),
+            glm::vec3(loot_hint_.x, 0.02f, loot_hint_.z));
+        plate = glm::scale(plate, glm::vec3(1.35f, 0.04f, 1.35f));
+        draw_box_tinted(plate, glm::vec3(4.6f, 3.7f, 1.2f));
+    }
+
+    // Скелеты-враги/манекены (этап 6): после пропов, поверх в depth-порядке.
+    // Этап 7.3: ХП-полоски — отдельным 2D-проходом ПОСЛЕ draw() (App зовёт
+    // draw_skeleton_hp) — тем же стилем, что HUD героя, а не мировыми
+    // боксами под lit-шейдером; правило видимости то же, что в 7.2
+    // (наведённый — всегда, раненый — и без наведения).
+    for (const SkeletonSlot& s : skeletons_) {
+        draw_model_at(s.model, s.position, s.yaw, glm::vec3(0.8f, 0.75f, 0.7f));
+    }
 
     // Герой: ржаво-каменный тинт (наследие куба этапа 1).
     draw_box_tinted(hero_matrix, glm::vec3(1.6f, 0.9f, 0.6f));
 
     gl::BindTexture(GL_TEXTURE_2D, 0);
     gl::UseProgram(0);
-
-    // HUD поверх сцены (этап 4): отключаем depth-write, чтобы полоска
-    // не дралась с миром за z, и рисуем после всей сцены. Отдельный
-    // glClear НЕ нужен — сцена уже нарисована, HUD только поверх.
-    // 5.1: сюда же полоски HP скелетов — мир→NDC, тот же flat-шейдер.
-    if (hud_program_ != 0) {
-        gl::Disable(GL_DEPTH_TEST);
-        draw_health_bars(hp_positions_.data(), hp_values01_.data(),
-                         reinterpret_cast<const bool*>(hp_alive_.data()),
-                         static_cast<int>(hp_positions_.size()));
-        draw_stamina_bar(stamina01, exhausted);
-        // Этап 6: HP игрока над стаминой — урон врагов виден (ревью
-        // юзера: «где хп бар?»). Тот же flat-пасс, ниже после стамины.
-        draw_hero_hp_bar(hero_hp01);
-        gl::Enable(GL_DEPTH_TEST);
-    }
-}
-
-void SceneRender::draw_hud_quad(const glm::vec2& corner, const glm::vec2& size,
-                                const glm::vec3& color) {
-    // NDC-квад. Аргументы — в «оконных» долях [0..1] от левого-НИЖНЕГО
-    // угла (так удобнее думать про UI), здесь переводим в NDC [-1..1]:
-    // x_ndc = 2*x - 1 (лево = -1), y_ndc = 2*y - 1 (низ = -1).
-    // GLM mat3x2 = 3 столбца × 2 строки; конструктор заполняет ПО
-    // СТОЛБЦАМ: col0=(sx,0), col1=(0,sy), col2=(tx,ty), и
-    // mat*vec3(a,1) = (sx*a.x + tx, sy*a.y + ty). Поймано пиксель-
-    // чеком: в первой версии квад был в [0..1] и полоска висела
-    // в центре экрана (x>0 = правая половина NDC).
-    const glm::vec2 ndc_corner(2.0f * corner.x - 1.0f,
-                               2.0f * corner.y - 1.0f);
-    const glm::vec2 ndc_size(2.0f * size.x, 2.0f * size.y);
-    const glm::mat3x2 model(ndc_size.x, 0.0f,
-                            0.0f, ndc_size.y,
-                            ndc_corner.x, ndc_corner.y);
-    gl::UniformMatrix3x2fv(u_hud_model_loc_, 1, GL_FALSE, glm::value_ptr(model));
-    gl::Uniform3f(u_hud_color_, color.x, color.y, color.z);
-    gl::BindVertexArray(hud_vao_);
-    gl::DrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
-    gl::BindVertexArray(0);
-}
-
-void SceneRender::draw_stamina_bar(float stamina01, bool exhausted) {
-    // Flat-программу биндим здесь (а не в draw_hud_quad): один бинд на
-    // полоску, три квада — юниформы и VAO уже адресованы ей. Сцена
-    // оставила UseProgram(0) — без явного бинда юниформы ушли бы в
-    // никуда (поймано пиксель-чеком: полоска отсутствовала).
-    gl::UseProgram(hud_program_);
-
-    // Полный кадр: тёмная подложка-« рамка» чуть больше заливки, чтобы
-    // уровень читался и на тёмном фоне леса.
-    const glm::vec2 bar_size(kStaminaBarW, kStaminaBarH);
-    const glm::vec2 bar_corner(kStaminaMarginX, kStaminaMarginY);
-
-    draw_hud_quad(bar_corner, bar_size, kStaminaBack);
-
-    // Заливка: доля бака. Цвет — «дыхание» (янтарный) в норме, красный
-    // в фазе «выдохся» (бак был в ноль; 4.2.2 — до СЕРЕДИНЫ шкалы,
-    // с середины снова янтарная и спринт доступен) — игрок без цифр
-    // видит, ЧТО происходит: бежит/выдохся/отдышится вот здесь.
-    const float fill_w = kStaminaBarW * stamina01;
-    const glm::vec3 fill = exhausted ? kStaminaFillLocked : kStaminaFill;
-    if (fill_w > 0.0f) {
-        draw_hud_quad(bar_corner, glm::vec2(fill_w, kStaminaBarH), fill);
-    }
-    // 4.2: насечка-порог убрана — гистерезиса min_sprint/min_resume
-    // больше нет; красная заливка вместо насечки сообщает «выдохся».
-}
-
-void SceneRender::draw_hero_hp_bar(float hp01) {
-    // Этап 6 (ревью юзера: «где хп бар?»): здоровье игрока — полоска
-    // НАД стаминой (левый нижний угол): тёмная подложка + тёмно-красная
-    // заливка доли. Заливка тускнеет к низу HP (0.35 доли — «на
-    // пределе»): игрок видит и сколько осталось, и НАСКОЛЬКО плохо.
-    // Без цифр — GDD-тон: «читает дистанцию/стойку сам».
-    gl::UseProgram(hud_program_);
-
-    const glm::vec2 size(kStaminaBarW, kStaminaBarH);
-    const glm::vec2 corner(kStaminaMarginX,
-                           kStaminaMarginY + kStaminaBarH + 0.012f);
-
-    draw_hud_quad(corner, size, kStaminaBack);
-
-    const float fill_w = kStaminaBarW * hp01;
-    // Красный глубокий → тусклый бордовый при hp01 < 0.35.
-    const glm::vec3 fill(0.72f, 0.18f + 0.10f * hp01, 0.12f + 0.06f * hp01);
-    if (fill_w > 0.0f) {
-        draw_hud_quad(corner, glm::vec2(fill_w, kStaminaBarH), fill);
-    }
-}
-
-
-// Этап 6: транзиентные пропы (дроп-кости на полу). Слой живёт ОДИН
-// кадр: App перезадаёт после set_skeletons (render → draw), сброс —
-// в начале draw_transient_props: следующий кадр начнётся пустым.
-// Ревью юзера: «череп огромный» — модель skull01 натурального скелета
-// (~1.5 м). Скейл = target_size / поперечник bounds: кость-трофей
-// ~30 см, лежит на полу (низ bounds на y=0).
-void SceneRender::add_transient_prop(const GlbModel* model,
-                                      const glm::vec3& position, float scale) {
-    if (model == nullptr) {
-        return;   // модель не загрузилась — кость невидима (лог уже был)
-    }
-    Prop prop;
-    prop.model = model;
-    prop.position = position;
-    prop.yaw = 0.0f;
-    prop.scale = scale;
-    // Целиком над полом: полувысота отскейленного bounds + 2 см
-    // запаса. Раньше «полувысота» клала заднюю полу-оболочку меша
-    // под землю по depth (изо-луч видел землю ПЕРЕД черепом) — кость
-    // вырезал depth-тест (CI: с Disable(Depth) видна, с Enable — нет).
-    const float span_y = model->bounds_max.y - model->bounds_min.y;
-    prop.y_offset = span_y * scale * 0.5f + 0.02f;
-    transient_props_.push_back(prop);
-}
-
-void SceneRender::draw_transient_props() {
-    for (const Prop& prop : transient_props_) {
-        // Мировой подъём ДО scale: цепочка T*S*T_local масштабирует
-        // локальный перенос (y_offset сжимался в scale раз — кость
-        // опускалась под землю, depth её вырезал; найдено CI-диффом:
-        // с Disable(GL_DEPTH_TEST) кость видна, с Enable — нет).
-        glm::vec3 pos = prop.position;
-        pos.y += prop.y_offset;
-        glm::mat4 model = glm::translate(glm::mat4(1.0f), pos);
-        model = glm::scale(model, glm::vec3(prop.scale));
-        model = glm::rotate(model, glm::radians(prop.yaw), glm::vec3(0, 1, 0));
-        const glm::mat4 mvp = camera_.projection() * camera_.view() * model;
-        gl::UniformMatrix4fv(u_mvp_, 1, GL_FALSE, glm::value_ptr(mvp));
-        gl::UniformMatrix4fv(u_model_, 1, GL_FALSE, glm::value_ptr(model));
-        for (const GlbModelPart& part : prop.model->parts) {
-            if (part.texture != 0) {
-                gl::BindTexture(GL_TEXTURE_2D, part.texture);
-                gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
-            } else {
-                gl::BindTexture(GL_TEXTURE_2D, grid_tex_);
-                gl::Uniform3f(u_tint_, part.base_color[0], part.base_color[1],
-                              part.base_color[2]);
-            }
-            gl::BindVertexArray(part.vao);
-            // Мелкий трофей (кость ~30 см) рисуем поверх мира без
-            // depth-сравнения с землёй: изометрический луч к нижним
-            // вершинам «зарывается» под плоскость земли и depth
-            // вырезает весь меш (CI: с Disable — видна, с Enable —
-            // нет). Для предмета-подбора заметность важнее строгой
-            // глубины; depth-write тоже выкл, чтобы не портить z-буфер
-            // дома/пропов за костью.
-            gl::Disable(GL_DEPTH_TEST);
-            gl::DepthMask(GL_FALSE);
-            gl::DrawElements(GL_TRIANGLES, static_cast<int>(part.index_count),
-                             GL_UNSIGNED_INT, nullptr);
-            gl::DepthMask(GL_TRUE);
-            gl::Enable(GL_DEPTH_TEST);
-            gl::BindVertexArray(0);
-        }
-    }
-    transient_props_.clear();   // слой кадра: следующий draw начнётся пустым
 }
 
 }  // namespace unav

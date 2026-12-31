@@ -68,6 +68,7 @@ extern PFNGLUNIFORMMATRIX4FVPROC UniformMatrix4fv;
 // Этап 4: HUD-полоска — mat3x2 модели NDC-квада (без proj*view).
 extern PFNGLUNIFORMMATRIX3X2FVPROC UniformMatrix3x2fv;
 extern PFNGLUNIFORM3FPROC Uniform3f;
+extern PFNGLUNIFORM4FPROC Uniform4f;   // этап 7.2: RGBA-тинт спрайтов лута
 extern PFNGLUNIFORM1FPROC Uniform1f;
 extern PFNGLUNIFORM1IPROC Uniform1i;
 extern PFNGLGENTEXTURESPROC GenTextures;

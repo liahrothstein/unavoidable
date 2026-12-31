@@ -1,10 +1,25 @@
 #pragma once
-// Этап 0→3: окно SDL3 + контекст OpenGL 3.3 core + игровой цикл с фиксированным
+// Этап 0→7.2: окно SDL3 + контекст OpenGL 3.3 core + игровой цикл с фиксированным
 // шагом (Fix Your Timestep) + владение физическим миром Box3D.
-// Этап 1 добавил сценический рендер (изометрическая камера, lit-шейдер,
-// туман); этап 2.2 — управляемого персонажа (капсула, camera-relative
-// WASD/спринт/присед, без прыжков); этап 3 — мир-сцену из зоны JSON
-// (дома с Diablo-скрытием стен, пропы, периметр по краю поляны).
+// Этап 1 — сценический рендер (изометрия, lit-шейдер, туман); этап 2.2 —
+// персонаж (капсула, camera-relative WASD/спринт/присед); этап 3 — мир-сцена
+// из JSON (дома с Diablo-скрытием, пропы, периметр); этап 4 — стамина;
+// этап 5 — боёвка (прицел курсором, манекены); этап 6 — враги (ФСМ,
+// урон игроку, кости-дроп); этап 7 — лут (E, сид) и grid-инвентарь (I);
+// этап 7.2 — инвентарь 2D-иконками лута + ХП над врагом при наведении;
+// этап 7.3 — правки по фидбеку: клик в инвентаре НЕ бьёт и не тратит
+// стамину, ХП-бар врага в стиле HUD героя, череп-дроп ~30 см на полу.
+// этап 7.4 — тосты подбора: обыск точки/подбор кости толкает предмет в
+// ленту уведомлений (правый верхний угол, затухание; --toast-demo — CI).
+//
+// 7.1 (merge): склейка потерянных веток. Дельта этапа 7 приехала из новой
+// песочницы БЕЗ кода этапов 4–6 юзера: app.cpp заменился на версию, которая
+// звала player_.fixed_update уже не существующей сигнатурой (без aim_dir) —
+// сборка падала, юзер гонял СТАРЫЙ бинарник, «I не работает» — оттуда.
+// Этот app.h/app.cpp — честная склейка ОБОИХ веток: бой/враги/стамина (4–6)
+// + лут/инвентарь (7) в одном цикле. CMakeLists собирает combat/enemy/
+// debug_render обратно; inventory_test из потерянной сессии НЕ собирается
+// (API не совпадает с текущим inventory.h) — файл оставлен, см. devlog.
 
 #include <SDL3/SDL.h>
 
@@ -15,12 +30,15 @@
 
 #include <glm/glm.hpp>
 
-#include "combat.h"
-#include "enemy.h"
+#include "combat.h"      // CombatDummy, StrikeEvent (этап 5)
+#include "enemy.h"       // Enemy, EnemyProfile (этап 6)
 #include "input.h"
+#include "inventory.h"
+#include "loot.h"
 #include "physics_world.h"
 #include "player.h"
 #include "scene_render.h"
+#include "toast.h"     // этап 7.4: лента тостов подбора (pickup_feed_)
 #include "zone.h"
 #include "zone_build.h"
 
@@ -35,8 +53,8 @@ class App {
 public:
     static constexpr int kWindowWidth = 1600;
     static constexpr int kWindowHeight = 900;
-    static constexpr double kFixedDt = 1.0 / 60.0;   // фиксированный шаг физики (Box3D docs)
-    static constexpr int kSubSteps = 4;             // рекомендованное число подшагов
+    static constexpr double kFixedDt = 1.0 / 60.0;   // фиксированный шаг физики
+    static constexpr int kSubSteps = 4;              // рекомендованное число подшагов
 
     App();
     ~App();
@@ -45,10 +63,21 @@ public:
     App& operator=(const App&) = delete;
 
     // Полный жизненный цикл: init → run → shutdown. Возвращает код выхода.
-    // argv: --screenshot=<путь> — сохранить кадр и выйти (CI-проверка
-    // рендера без дисплея человека; работает под Xvfb);
-    // --spawn=<имя> — старт у точки спавна с этим именем из зоны
-    // (для скриншотов «внутри дома» и отладки; default "player").
+    // argv: --screenshot=<путь> — сохранить кадр и выйти (CI, Xvfb);
+    // --spawn=<имя> — точка спавна из зоны (default "player");
+    // --seed=<число> — сид лута (default 20261231);
+    // --inv-open — инвентарь с первого кадра (скриншот-верификация);
+    // --no-hide — выключить Diablo-скрытие стен (A/B-верификация);
+    // --kill-dummies / --kill-enemies — добить всех перед снимком
+    // (CI-кадры «после смерти»: манекены исчезли, кости лежат);
+    // --mouse-x=<px> / --mouse-y=<px> (этап 7.2) — курсор для CI-снимка:
+    // ховер ХП над врагом и оверлей инвентаря рисуются с этим курсором;
+    // --inv-demo — контрольный набор предметов в инвентарь (снимок иконок);
+    // --ci-lmb (этап 7.3) — синтетический клик ЛКМ на 30-м шаге прогрева
+    // (скриншот-режим): печатает стамину после клика — с --inv-open она
+    // НЕ должна упасть (панель ест клик), без панели — падает на цену удара;
+    // --toast-demo (этап 7.4) — контрольные тосты подбора с первого кадра
+    // (CI-снимок плашек без честного обыска, как --inv-demo для иконок).
     int run(int argc, char** argv);
 
 private:
@@ -56,32 +85,57 @@ private:
     void shutdown();
     void poll_events();
     void update(const InputState& input, float dt);   // фиксированный шаг, 60 Гц
-    void render();                                   // каждый кадр
+    void render();                                    // каждый кадр
     void loop();
     bool save_screenshot(const char* path);     // SDL_Surface → BMP
-    // assets/ от корня репозитория: сине́м из build/<preset>/, поднимаемся
-    // до каталога с CMakeLists.txt (два уровня в наших пресетах).
-    static std::filesystem::path find_assets_root(const char* argv0);
 
-    // Коллбэк для build_zone_blockers: габариты префаба через MeshPool
-    // (GL-контекст уже создан). ctx — this App.
-    static const PropCollider* prop_bounds_of(void* ctx, const std::string& prefab);
-
-    // Этап 5: прицел — экран (мышь) → мировая точка на полу (у=0).
-    // Ортокамера: NDC-луч мыши пересекает плоскость пола, мировая
-    // точка = origin + t*dir. Возвращает false, если луч в небо
-    // (практически невозможен при орто-ракурсе, но честность превыше).
-    // НЕ const: camera() отдаёт неконстную ссылку (юниформ-кэш рендера).
+    // Этап 5: курсор → мировая точка на полу (прицел ударов).
     bool mouse_world_point(const InputState& in, glm::vec3* out);
 
-    // Этап 5: применить событие удара к манекеням (урон + отброс).
-    void apply_strike_to_dummies(const StrikeEvent& strike);
-    // Этап 6: то же для врагов (урон/смерть → дроп кости).
-    void apply_strike_to_enemies(const StrikeEvent& strike);
-    // Этап 6: подбор кости (E рядом с дропом) — в update().
-    void try_pickup_bones(const InputState& in);
-    // Скорость игрока (слух бега врагов, GDD §2.4).
-    glm::vec3 player_velocity() const;
+    // Этап 5→6: событие удара игрока → манекены И враги (урон+отброс).
+    void apply_strike(const StrikeEvent& strike);
+
+    // Этап 6: шаг всех врагов; урон игроку, смерть → респавн.
+    void update_enemies(float dt);
+
+    // Этап 6: HP героя упал в ноль → возврат на спавн (труп с лутом —
+    // пост-MVP по GDD, сейчас честный рестарт позиции).
+    void respawn_player();
+
+    // Этап 7: E — обыск ближайшей точки лута ИЛИ подбор ближайшей
+    // кости-дропа (обе вещи в kInteractRadius, приоритет — кость).
+    void try_search_loot();
+
+    // Этап 7: ввод открытого инвентаря (ЛКМ/ПКМ по ячейкам).
+    void handle_inventory_input(const InputState& in);
+
+    // Этап 7.2: --inv-demo — контрольный набор предметов в инвентарь
+    // (CI-снимок иконок: все 11 типов + стаки разной полноты, факел в руке).
+    void fill_demo_inventory();
+
+    // Этап 7.3: синтетический клик ЛКМ по ЦЕНТРУ ячейки (0,0) для CI
+    // (--ci-lmb): событие мыши с координатами через Input::handle_event —
+    // клик проходит тем же путём, что живой (инвентарь/бой видят его).
+    void synthetic_lmb_click();
+
+    // assets/ от корня репозитория: сине́м из build/<preset>/, поднимаемся
+    // до каталога с CMakeLists.txt.
+    static std::filesystem::path find_assets_root(const char* argv0);
+
+    // Коллбэк для build_zone_blockers: габариты префаба через MeshPool.
+    static const PropCollider* prop_bounds_of(void* ctx, const std::string& prefab);
+
+    // Этап 7: сид по умолчанию; радиус обыска (капсула 0.35 + рука).
+    static constexpr std::uint64_t kDefaultRunSeed = 20261231ull;
+    static constexpr float kInteractRadius = 1.8f;
+
+    // Этап 5: два манекена у спавна (R — хилка; врагов R не чинит).
+    static constexpr int kDummyCount = 2;
+    // Этап 6: патруль в деревне — 2 мечника, тяжёлый, лучник (GDD §5.3).
+    static constexpr int kEnemyCount = 4;
+    // Этап 6: HP героя (бинт из инвентаря лечит +35, этап 7.1).
+    static constexpr float kPlayerMaxHp = 100.0f;
+    static constexpr float kBandageHeal = 35.0f;
 
     SDL_Window* window_ = nullptr;
     SDL_GLContext gl_ = nullptr;
@@ -90,13 +144,11 @@ private:
     std::string screenshot_path_;
     std::string spawn_name_ = "player";   // --spawn=<имя> из zone.spawns
     bool no_hide_ = false;                // --no-hide: A/B-верификация скрытия
-    // --kill-dummies (CI 5.2): до снимка добить обоих манекенов
-    // синтетическими ударами — кадр должен быть БЕЗ скелетов/полосок.
-    bool kill_dummies_ = false;
-    // --kill-enemies (CI 6): убить ближайшего к спавну врага — кадр
-    // с черепом-дропом на полу (проверка масштаба кости ~30 см).
-    bool kill_enemies_ = false;
+    bool kill_dummies_ = false;           // --kill-dummies (CI-снимок)
+    bool kill_enemies_ = false;           // --kill-enemies (CI-кадр дропа)
     std::filesystem::path assets_root_;   // запоминаем для init() сцены
+
+    glm::vec3 player_spawn_{0.0f, 4.0f, 0.0f};   // респавн при смерти (этап 6)
 
     Input input_;
     PhysicsWorld physics_;
@@ -105,25 +157,36 @@ private:
     FrameStats stats_;
     std::unique_ptr<Zone> zone_;   // мир-сцена этапа 3 (null, если зоны нет)
 
-    // Этап 5: тренировочные манекены (два, по бокам от центра поляны —
-    // бей лёгким/тяжёлым и смотри урон/отброс; хилка для повторных
-    // забегов — R, в update). 5.1: рендер — GLB-скелеты (не боксы).
-    static constexpr int kDummyCount = 2;
+    // ── Этап 5: манекены ──
     CombatDummy dummies_[kDummyCount];
-    const GlbModel* skel_model_ = nullptr;   // enemy_skel_melee (MeshPool)
+    const GlbModel* dummy_model_ = nullptr;   // enemy_skel_melee для манекенов
 
-    // Этап 6 (GDD §5.3/§12): патрули врагов — 3 мечника + 1 тяжёлый +
-    // 1 лучник в угодьях, ФСМ патруль→агр→атака→возврат; смерть =
-    // деспаун + кость-дроп (валюта бартера). Модели — GLB из MeshPool.
-    static constexpr int kEnemyCount = 5;
+    // ── Этап 6: враги ──
     Enemy enemies_[kEnemyCount];
-    const GlbModel* enemy_models_[3] = {};   // [melee, heavy, ranged]
-    const GlbModel* bone_model_ = nullptr;   // skull01 — дроп-кость
-    int bones_collected_ = 0;   // счётчик подбора (бартер — этап 8)
-    // HP игрока (GDD §5: урон врагов; смерть героя = труп с лутом —
-    // этап 9 «смерть, дебаффы», пока — урон в лог + HUD-полоска).
-    static constexpr float kPlayerMaxHp = 100.0f;
+    const GlbModel* enemy_models_[kEnemyCount] = {};
+    glm::vec3 enemy_prev_[kEnemyCount] = {};  // yaw по движению (face_to —
+                                              // рендеру задаёт App)
     float player_hp_ = kPlayerMaxHp;
+
+    // ── Этап 7: лут и инвентарь ──
+    LootRun loot_run_;        // состояние точек лута прогона (роллы/обыски)
+    Inventory inventory_;     // сетка 6×5 + 2 руки + сумка
+    bool inv_open_ = false;   // I — панель инвентаря поверх сцены
+    ItemStack cursor_stack_;  // ЛКМ «взять/положить»: стак в руке мыши
+    std::uint64_t run_seed_ = kDefaultRunSeed;  // сид прохождения (--seed=)
+    bool start_inv_open_ = false;   // --inv-open (скриншот-верификация оверлея)
+    PickupFeed pickup_feed_;  // этап 7.4: тосты подбора (push в try_search_loot)
+
+    // Этап 7.2: --mouse-x/--mouse-y — «курсор» CI-снимка (ховер ХП над
+    // врагом, позиция стака в оверлее). Плюс дамп экранных позиций скелетов
+    // перед сохранением снимка: куда наводить курсор следующим прогоном.
+    bool forced_mouse_ = false;
+    float forced_mouse_x_ = 0.0f;
+    float forced_mouse_y_ = 0.0f;
+    bool dump_skeleton_screen_ = false;
+    bool inv_demo_ = false;   // --inv-demo (CI-снимок иконок инвентаря)
+    bool ci_lmb_ = false;     // --ci-lmb (этап 7.3): тест стамины при клике в инвентаре
+    bool toast_demo_ = false;   // --toast-demo (этап 7.4): контрольные тосты подбора
 };
 
 }  // namespace unav

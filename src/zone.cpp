@@ -91,6 +91,65 @@ glm::vec3 parse_vec3(const mj::Value& v, const glm::vec3& def) {
         static_cast<float>(v.at(2)->as_number(def.z)));
 }
 
+// Этап 7: парсинг точки лута — prop-поля + категория/пул/роллы/шанс пусто.
+// Опциональные поля с дефолтами: category=container, pool=village,
+// rolls=2, empty=0.3 (план §7.2). Невалидные значения — ошибка зоны:
+// rolls вне 1..4, empty вне [0..1], незнакомая категория/пул.
+bool parse_loot_point(const mj::Value& v, LootPoint* out, std::string* err) {
+    // Проп-часть: prefab/pos/yaw — как у обычного пропа.
+    const mj::Value* prefab = v.find("prefab");
+    if (prefab == nullptr) {
+        *err = "loot: missing 'prefab'";
+        return false;
+    }
+    out->prefab = prefab->as_string("");
+    const mj::Value* pos = v.find("pos");
+    if (pos == nullptr || pos->size() != 3) {
+        *err = "loot '" + out->prefab + "': 'pos' must be [x,y,z]";
+        return false;
+    }
+    out->pos = glm::vec3(
+        static_cast<float>(pos->at(0)->as_number(0.0)),
+        static_cast<float>(pos->at(1)->as_number(0.0)),
+        static_cast<float>(pos->at(2)->as_number(0.0)));
+    out->yaw = static_cast<float>(v.find("yaw") != nullptr
+        ? v.find("yaw")->as_number(0.0) : 0.0);
+
+    // Категория: контейнер / тайник / труп.
+    if (const mj::Value* cat = v.find("category")) {
+        if (!parse_loot_category(cat->as_string("container"), &out->category)) {
+            *err = "loot '" + out->prefab + "': unknown 'category' (use "
+                    "container|stash|corpse)";
+            return false;
+        }
+    }
+    // Пул ассортимента: деревня / лес (Угодья).
+    if (const mj::Value* pool = v.find("pool")) {
+        if (!parse_loot_pool(pool->as_string("village"), &out->pool)) {
+            *err = "loot '" + out->prefab + "': unknown 'pool' (use "
+                    "village|forest)";
+            return false;
+        }
+    }
+    // Роллы: 1..4 броска (план §7.2).
+    if (const mj::Value* rolls = v.find("rolls")) {
+        out->rolls = static_cast<int>(rolls->as_number(2.0));
+        if (out->rolls < 1 || out->rolls > 4) {
+            *err = "loot '" + out->prefab + "': 'rolls' must be 1..4";
+            return false;
+        }
+    }
+    // Шанс пустой точки: 0..1 (план: 20–40%).
+    if (const mj::Value* empty = v.find("empty")) {
+        out->empty_chance = static_cast<float>(empty->as_number(0.3));
+        if (out->empty_chance < 0.0f || out->empty_chance > 1.0f) {
+            *err = "loot '" + out->prefab + "': 'empty' must be [0..1]";
+            return false;
+        }
+    }
+    return true;
+}
+
 // Сторона двери из строки ("S"/"E"/"N"/"W"/"none").
 HouseDoor parse_door(const std::string& s) {
     if (s == "S") return HouseDoor::South;
@@ -567,13 +626,13 @@ std::unique_ptr<Zone> Zone::load(const std::filesystem::path& json_path) {
     }
     if (const mj::Value* arr = root->find("loot")) {
         for (std::size_t i = 0; i < arr->size(); ++i) {
-            ZoneProp prop;
-            if (!parse_prop(*arr->at(i), &prop, &err)) {
+            LootPoint point;   // этап 7: категория/пул/роллы — см. parse_loot_point
+            if (!parse_loot_point(*arr->at(i), &point, &err)) {
                 std::fprintf(stderr, "unavoidable: zone %s: loot[%zu]: %s\n",
                              zone->name_.c_str(), i, err.c_str());
                 return nullptr;
             }
-            zone->loot_.push_back(std::move(prop));
+            zone->loot_.push_back(std::move(point));
         }
     }
     if (const mj::Value* arr = root->find("spawns")) {

@@ -1,5 +1,5 @@
 #pragma once
-// Этап 3→3.1: мир-сцена — зона из JSON (план §5.2). Формат: массив записей
+// Этап 3→7.1: мир-сцена — зона из JSON (план §5.2). Формат: массив записей
 // {prefab, позиция, поворот} + дома + точки лута + спавны. Первую зону
 // расставляем руками (мир фиксирован и hand-crafted по GDD), редактор
 // уровней не нужен. Зона — чистые данные (ни GL, ни физики): парсится
@@ -10,8 +10,8 @@
 //     по AABB (zone_build), мелкий декор без коллизии.
 //   * Дома — постройки из стен-«модулей»: каждая стена — бокс-хулл по
 //     габаритам (НЕ по мешу — план §5.2), дверь = отсутствие бокса.
-//     Дома БЕЗ GLB: кит зданий не передан, стены — процедурная
-//     геометрия (батч в SceneRender).
+//     Рендер — кит GLB-модулями (3.2.2: bld_*), фолбэк — процедурные
+//     боксы, если мешы кита не грузятся.
 //   * Diablo-правило (ревью этапа 3 + правило юзера 3.2.3): снаружи
 //     стена скрывается, когда ПЕРЕКРЫВАЕТ ГЕРОЯ с точки зрения камеры —
 //     луч камера→герой пересекает OBB стены (slab-test), а не «игрок
@@ -29,13 +29,21 @@
 // {
 //   "name": "village",
 //   "ground": {"half": 30},                      // поляна, метры
-//   "props":  [{"prefab": "boulder01", "pos": [x,y,z], "yaw": 25}],
+//   "props":  [{"prefab": "boulder01", "pos": [x,y,z], "yaw": 25,
+//               "scale": 1.2}],
 //   "houses": [{"name": "house1", "pos": [x,0,z], "yaw": 0,
-//               "half": [hx, hz], "height": 2.6, "wall_t": 0.3,
-//               "door": "S", "roof_color": [r,g,b], "wall_color": [...]}],
-//   "loot":   [{"prefab": "orn_chest01", "pos": [x,y,z], "yaw": 0}],
+//               "half": [hx, hz], "height": 2.6, "door": "S",
+//               "kit": {"nx": 2, "nz": 2, "scale": 2.0},
+//               "roof_color": [r,g,b], "wall_color": [...]}],
+//   "loot":   [{"prefab": "orn_chest01", "pos": [x,y,z], "yaw": 0,
+//               "category": "container", "pool": "village",
+//               "rolls": 3, "empty": 0.25}],
 //   "spawns": [{"name": "player", "pos": [0, 4, 0]}]
 // }
+// Этап 7: loot-записи — полноценные точки лута (loot.h); category/pool/
+// rolls/empty опциональны — дефолты container/village/2/0.3 (совмести-
+// мость с зонами этапа 3). Рендер рисует их тем же GLB, что и пропы;
+// интерактив/роллы — LootRun в App.
 
 #include <cstddef>
 #include <cstdint>
@@ -46,6 +54,8 @@
 
 #include <glm/glm.hpp>
 
+#include "loot.h"   // LootPoint (этап 7: лут — данные, не только визуал)
+
 namespace unav {
 
 // Ориентация дома: сторона света, к которой смещён дверной проём.
@@ -55,7 +65,7 @@ enum class HouseDoor : std::uint8_t { None, South, East, North, West };
 // на фейсинге остаётся только диагностика — скрытие теперь по лучу).
 enum class WallFacing : std::uint8_t { South, East, North, West };
 
-// Проп/лут: только визуал (GLB из assets/models), коллизии не имеет.
+// Проп/декор: только визуал (GLB из assets/models), коллизии не имеет.
 // Кит-модули домов (3.2) — те же ZoneProp в ZoneHouse::kit_props.
 struct ZoneProp {
     std::string prefab;        // имя файла без .glb
@@ -160,7 +170,9 @@ public:
     const std::string& name() const { return name_; }
     float ground_half() const { return ground_half_; }
     const std::vector<ZoneProp>& props() const { return props_; }
-    const std::vector<ZoneProp>& loot() const { return loot_; }
+    // Этап 7: точки лута — LootPoint (категория/пул/роллы для LootRun);
+    // рендер рисует их как обычные GLB-пропы по prefab/pos/yaw.
+    const std::vector<LootPoint>& loot() const { return loot_; }
     const std::vector<ZoneHouse>& houses() const { return houses_; }
     const std::vector<ZoneSpawn>& spawns() const { return spawns_; }
 
@@ -171,7 +183,7 @@ private:
     std::string name_ = "zone";
     float ground_half_ = 30.0f;
     std::vector<ZoneProp> props_;
-    std::vector<ZoneProp> loot_;
+    std::vector<LootPoint> loot_;   // этап 7: интерактивные точки лута
     std::vector<ZoneHouse> houses_;
     std::vector<ZoneSpawn> spawns_;
 };

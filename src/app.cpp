@@ -1,9 +1,14 @@
-// Этап 0→3: реализация App. Этап 3 — мир-сцена из зоны JSON: дома
-// (процедурные стены + крыши, коллизия бокс-хуллами), пропы/лут из GLB,
-// периметр по краю поляны, Diablo-скрытие ближних стен, когда игрок
-// внутри дома. Мувмент — этап 2.2: WASD camera-relative, спринт Shift,
-// присед LCtrl, прыжков нет. Специфика среды: песочница без дисплея,
-// прогон под Xvfb; если окно не создаётся, печатаем понятную ошибку.
+// Этап 0→7.1: реализация App. Склейка веток юзера (этапы 4–6: стамина,
+// боёвка прицелом, манекены, враги с ФСМ и костями) с песочницей этапа 7
+// (точки лута по сиду + grid-инвентарь). Причина склейки — см. app.h.
+//
+// Порядок фиксированного шага (важно для честности физики):
+//   aim (курсор→пол) → Player::fixed_update (пишет скорость, страйк) →
+//   apply_strike (урон/отброс манекенам и врагам) → враги fixed_update →
+//   PhysicsWorld::step → камера/скрытие.
+// Этап 7 поверх: E — обыск/подбор, I — инвентарь (ЛКМ/ПКМ по ячейкам).
+// Специфика среды: песочница без дисплея, прогон под Xvfb; если окно не
+// создаётся, печатаем понятную ошибку.
 
 #include "app.h"
 
@@ -11,13 +16,13 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <cstring>
 #include <vector>
 
 #include <glm/gtc/matrix_transform.hpp>
 
 #include "gl_loader.h"
+#include "items.h"
 
 namespace unav {
 
@@ -27,12 +32,39 @@ namespace {
 // y=4: падение «оживляет» физику и не пересекается с домами.
 constexpr glm::vec3 kDefaultSpawn{0.0f, 4.0f, 0.0f};
 
+// Индекс действия в массивах InputState (короче, чем каст в каждом месте).
+constexpr std::size_t act(Action a) {
+    return static_cast<std::size_t>(a);
+}
+
+// Этап 6: расстановка врагов в деревне. Профили — enemy.h (GDD §5.3:
+// «патрули скелетов трёх типов»). Маршруты — пинг-понг из 2–3 точек
+// (враги юзера ходят A↔B, ревью: «патруль = туда и обратно»).
+struct EnemySpawn {
+    const EnemyProfile* profile;
+    const char* zone_spawn;      // точка из zone_village.json, если есть
+    glm::vec3 fallback;          // иначе — сюда
+    glm::vec3 patrol[3];          // маршрут (пинг-понг)
+    int patrol_len;
+};
+// Порядок: мечник у кладбища, мечник у ручья, тяжёлый у руин, лучник
+// на опушке. Координаты — от спавна «player» (0,0): ручьём/поляна из
+// zone_village.json, ничего поверх домов и точек лута.
+constexpr EnemySpawn kEnemySpawns[4] = {
+    {&kEnemyMelee, "skeleton_melee", {-12.0f, 0.0f, -10.0f},
+     {{-12.0f, 0.0f, -10.0f}, {-4.0f, 0.0f, -7.0f}, {-10.0f, 0.0f, -2.0f}}, 3},
+    {&kEnemyMelee, nullptr, {6.0f, 0.0f, -14.0f},
+     {{6.0f, 0.0f, -14.0f}, {13.0f, 0.0f, -12.0f}}, 2},
+    {&kEnemyHeavy, nullptr, {-16.0f, 0.0f, 7.0f},
+     {{-16.0f, 0.0f, 7.0f}, {-9.0f, 0.0f, 5.0f}, {-14.0f, 0.0f, 1.0f}}, 3},
+    {&kEnemyRanged, "skeleton_ranged", {14.0f, 0.0f, 8.0f},
+     {{14.0f, 0.0f, 8.0f}, {18.0f, 0.0f, 2.0f}}, 2},
+};
+
 }  // namespace
 
 // assets/ от корня репозитория. Запускаемся из build/<preset>/unavoidable —
-// корень на два уровня выше бинарника. Фолбэк: текущий каталог (запуск из
-// корня, ./build/... не в PATH-манере) — исчерпаны оба, пропов не будет,
-// сцена честно останется «куб на сетке» (сообщение напечатает MeshPool).
+// корень на два уровня выше бинарника. Фолбэк: текущий каталог.
 std::filesystem::path App::find_assets_root(const char* argv0) {
     namespace fs = std::filesystem;
     fs::path dir = fs::absolute(fs::path(argv0)).parent_path();
@@ -90,9 +122,7 @@ bool App::init() {
     const char* version = reinterpret_cast<const char*>(gl::GetString(GL_VERSION));
     std::printf("unavoidable: GL context: %s\n", version ? version : "?");
 
-    // Зона этапа 3: мир-сцена из JSON. Грузим ДО сцены: рендеру нужны
-    // габарит земли и список пропов. Нет файла/битый — выходим с ошибкой:
-    // сцена без зоны больше не имеет смысла (пол и периметр строит зона).
+    // Зона этапа 3: мир-сцена из JSON. Нет файла/битый — выходим с ошибкой.
     zone_ = Zone::load(assets_root_ / "zone_village.json");
     if (zone_ == nullptr) {
         std::fprintf(stderr, "unavoidable: zone load failed\n");
@@ -120,14 +150,13 @@ bool App::init() {
         std::fprintf(stderr, "unavoidable: warning: spawn '%s' not found, "
                              "using default\n", spawn_name_.c_str());
     }
+    player_spawn_ = spawn;
     if (!player_.init(physics_, spawn)) {
         std::fprintf(stderr, "unavoidable: player body creation failed\n");
         return false;
     }
 
-    // Манекени (этап 5): скелеты-манекены из ассетов (5.1: вместо
-    // боксов — юзер «нету манекенов» + просил скелетов). Два — по
-    // бокам от спавна. Спавн над полом (y=4): осадка честной физикой.
+    // Манекены (этап 5): скелеты-тренировки по бокам от спавна; R — хилка.
     {
         const glm::vec3 right = scene_.camera().right_xz();
         const bool okA = dummies_[0].init(physics_, spawn + right * 2.5f + glm::vec3(0.0f, 4.0f, 0.0f));
@@ -136,78 +165,62 @@ bool App::init() {
             std::fprintf(stderr, "unavoidable: dummy creation failed\n");
             return false;
         }
-        // GLB-модель скелета: один MeshPool на процесс (кэш по имени).
-        skel_model_ = scene_.mesh_pool().load_prefab(assets_root_, "enemy_skel_melee");
-        if (skel_model_ == nullptr) {
+        dummy_model_ = scene_.mesh_pool().load_prefab(assets_root_, "enemy_skel_melee");
+        if (dummy_model_ == nullptr) {
             std::fprintf(stderr,
                          "unavoidable: warning: enemy_skel_melee.glb missing — "
                          "skeletons will not render (bodies remain)\n");
         }
     }
 
-    // Этап 6: патрули врагов в угодьях (GDD §5.3, §12): 3 мечника
-    // кольцом по поляне, тяжёлый — медленный обход центра, лучник —
-    // дальний патруль с «зорким» агро-радиусом. Все спавнятся над
-    // полом (осадка физикой), маршруты — в стороне от спавна игрока,
-    // чтобы первый шаг из дома не был мгновенной сварой.
-    {
-        enemy_models_[0] = scene_.mesh_pool().load_prefab(assets_root_, "enemy_skel_melee");
-        enemy_models_[1] = scene_.mesh_pool().load_prefab(assets_root_, "enemy_skel_heavy");
-        enemy_models_[2] = scene_.mesh_pool().load_prefab(assets_root_, "enemy_skel_ranged");
-        bone_model_ = scene_.mesh_pool().load_prefab(assets_root_, "skull01");
-        if (enemy_models_[0] == nullptr) {
-            std::fprintf(stderr,
-                         "unavoidable: warning: enemy GLB missing — "
-                         "enemies still simulate (render stub)\n");
+    // Враги (этап 6): спавн из kEnemySpawns (точка зоны — если есть в JSON,
+    // фолбэк — своя); маршрут — пинг-понг. Модель — по профилю.
+    for (int i = 0; i < kEnemyCount; ++i) {
+        const EnemySpawn& es = kEnemySpawns[i];
+        glm::vec3 pos = es.fallback;
+        if (es.zone_spawn != nullptr) {
+            if (const ZoneSpawn* s = zone_->spawn(es.zone_spawn)) {
+                pos = s->pos;
+            }
         }
+        glm::vec3 patrol[3];
+        for (int k = 0; k < es.patrol_len; ++k) {
+            patrol[k] = es.patrol[k];
+        }
+        if (!enemies_[i].init(physics_, *es.profile, pos, patrol, es.patrol_len)) {
+            std::fprintf(stderr, "unavoidable: enemy %d creation failed\n", i);
+            return false;
+        }
+        enemy_models_[i] = scene_.mesh_pool().load_prefab(assets_root_,
+                                                         es.profile->model_name);
+        if (enemy_models_[i] == nullptr) {
+            std::fprintf(stderr, "unavoidable: warning: %s.glb missing — "
+                                 "enemy %d renders as box\n",
+                         es.profile->model_name, i);
+        }
+        enemy_prev_[i] = pos;
+    }
 
-        // Мечники ×3: треугольник патруля ДАЛЬНЕ полукруга поляны —
-        // не в агро-радиусе игрока при старте (иначе свара на первом
-        // шаге из дома; поймано прогоном: -10 hp в первые секунды).
-        const glm::vec2 ring[3] = {glm::vec2(14.0f, 6.0f),
-                                   glm::vec2(-6.0f, 16.0f),
-                                   glm::vec2(2.0f, -16.0f)};
-        for (int i = 0; i < 3; ++i) {
-            glm::vec3 pts[3] = {glm::vec3(ring[i].x, 0.0f, ring[i].y),
-                                glm::vec3(ring[(i + 1) % 3].x, 0.0f,
-                                          ring[(i + 1) % 3].y),
-                                glm::vec3(ring[(i + 2) % 3].x, 0.0f,
-                                          ring[(i + 2) % 3].y)};
-            if (!enemies_[i].init(physics_, kEnemyMelee,
-                                  pts[0] + glm::vec3(0.0f, 1.0f, 0.0f), pts, 3)) {
-                std::fprintf(stderr, "unavoidable: melee enemy init failed\n");
-                return false;
-            }
-        }
-        // Тяжёлый: короткая петля у алтаря (медленный, плотный).
-        {
-            glm::vec3 pts[2] = {glm::vec3(-13.0f, 0.0f, -6.0f),
-                                glm::vec3(-8.0f, 0.0f, -9.0f)};
-            if (!enemies_[3].init(physics_, kEnemyHeavy,
-                                  pts[0] + glm::vec3(0.0f, 1.0f, 0.0f), pts, 2)) {
-                std::fprintf(stderr, "unavoidable: heavy enemy init failed\n");
-                return false;
-            }
-        }
-        // Лучник: дальняя дуга по краю поляны (зоркий, хрупкий).
-        {
-            glm::vec3 pts[3] = {glm::vec3(16.0f, 0.0f, 14.0f),
-                                glm::vec3(20.0f, 0.0f, 4.0f),
-                                glm::vec3(13.0f, 0.0f, 20.0f)};
-            if (!enemies_[4].init(physics_, kEnemyRanged,
-                                  pts[0] + glm::vec3(0.0f, 1.0f, 0.0f), pts, 3)) {
-                std::fprintf(stderr, "unavoidable: ranged enemy init failed\n");
-                return false;
-            }
-        }
+    // Этап 7: точки лута зоны → состояние прогона (роллы/обыски по сиду).
+    loot_run_.init(zone_->loot());
+    inv_open_ = start_inv_open_;   // --inv-open: панель с первого кадра
+    if (inv_demo_) {
+        fill_demo_inventory();   // этап 7.2: CI-набор для снимка иконок
+    }
+    if (toast_demo_) {
+        // Этап 7.4, --toast-demo: контрольные тосты для CI-снимка — как
+        // --inv-demo для иконок. Прогрев 60 шагов = 1 с — тосты на плато
+        // (после fade-in 0.25 с), снимок ловит плашки на полной альфе.
+        pickup_feed_.push(ItemId::Bone, 3);
+        pickup_feed_.push(ItemId::Bandage, 2);
+        pickup_feed_.push(ItemId::Torch, 1);
     }
 
     return true;
 }
 
 const PropCollider* App::prop_bounds_of(void* ctx, const std::string& prefab) {
-    // Габариты префаба через уже загруженную модель (MeshPool кэширует;
-    // здесь GL-контекст жив, поэтому грузим «в полную силу»).
+    // Габариты префаба через уже загруженную модель (MeshPool кэширует).
     App* app = static_cast<App*>(ctx);
     const GlbModel* model =
         app->scene_.mesh_pool().load_prefab(app->assets_root_, prefab);
@@ -220,110 +233,6 @@ const PropCollider* App::prop_bounds_of(void* ctx, const std::string& prefab) {
     col.bounds_min = model->bounds_min;
     col.bounds_max = model->bounds_max;
     return &col;
-}
-
-bool App::mouse_world_point(const InputState& in, glm::vec3* out) {
-    // Ортокамера: пиксель мыши → NDC → (proj*view)⁻¹ → точка на луче
-    // взгляда; пересечение с плоскостью пола y=0 даёт мировую точку.
-    // Порядок: clip → eye → world; масштаб w у ортокамеры 1, делить
-    // не на что — упрощаем без перспективного деления.
-    int w = 0, h = 0;
-    SDL_GetWindowSizeInPixels(window_, &w, &h);
-    if (w <= 0 || h <= 0) {
-        return false;
-    }
-    const glm::vec4 ndc(2.0f * in.mouse_x / static_cast<float>(w) - 1.0f,
-                        1.0f - 2.0f * in.mouse_y / static_cast<float>(h),
-                        -1.0f, 1.0f);   // z: ближняя плоскость NDC
-    const glm::mat4 inv_pv = glm::inverse(scene_.camera().projection()
-                                          * scene_.camera().view());
-    const glm::vec4 world4 = inv_pv * ndc;
-    const glm::vec3 pworld(world4.x, world4.y, world4.z);
-    const glm::vec3 dir = scene_.camera().target() - scene_.camera().eye();
-    if (std::fabs(dir.y) < 1e-4f) {
-        return false;   // взгляд горизонтален — пол не встретим
-    }
-    const float t = -pworld.y / dir.y;
-    if (t < 0.0f) {
-        return false;   // пол позади луча (ракурс сверху — не бывает)
-    }
-    *out = pworld + dir * t;
-    return true;
-}
-
-void App::apply_strike_to_dummies(const StrikeEvent& strike) {
-    // Событие удара: цели — тела из resolve_strike. Манекени ищутся
-    // по body id: линейный поиск по двум — честно и понятно.
-    // Деспауненные (умер) в хитбокс не попадают — тела в мире нет.
-    const glm::vec3 from = player_.render_position();
-    for (int i = 0; i < strike.count; ++i) {
-        for (CombatDummy& d : dummies_) {
-            if (B3_ID_EQUALS(d.body(), strike.bodies[i])) {
-                // Отброс ДО урона: take_hit может деспаунить тело —
-                // импульс в уничтоженное иначе улетел бы в мусор слота.
-                glm::vec3 kick = d.render_position() - from;
-                kick.y = 0.0f;
-                if (glm::dot(kick, kick) > 1e-8f) {
-                    apply_kick(d.body(), glm::normalize(kick),
-                              strike.profile.kick_speed);
-                }
-                d.take_hit(physics_, strike.profile.damage);
-            }
-        }
-    }
-}
-
-void App::apply_strike_to_enemies(const StrikeEvent& strike) {
-    // Этап 6: враги получают тот же удар, что манекени: тело врага —
-    // тоже динамическая капсула Box3D, resolve_strike их находит.
-    // Отброс ДО урона (смерть деспаунит тело — как манекенам 5.2).
-    const glm::vec3 from = player_.render_position();
-    for (int i = 0; i < strike.count; ++i) {
-        for (Enemy& e : enemies_) {
-            if (!e.has_body() || !B3_ID_EQUALS(e.body(), strike.bodies[i])) {
-                continue;
-            }
-            glm::vec3 kick = e.render_position() - from;
-            kick.y = 0.0f;
-            if (glm::dot(kick, kick) > 1e-8f) {
-                apply_kick(e.body(), glm::normalize(kick),
-                           strike.profile.kick_speed);
-            }
-            e.take_hit(physics_, strike.profile.damage);
-        }
-    }
-}
-
-void App::try_pickup_bones(const InputState& in) {
-    // E рядом с костью (радиус подбора 1.5 м — чуть больше дошины):
-    // кость в «инвентаре» (счётчик; сам grid-инвентарь — этап 7).
-    if (!in.pressed[static_cast<std::size_t>(Action::Interact)]) {
-        return;
-    }
-    const glm::vec3 p = player_.render_position();
-    for (Enemy& e : enemies_) {
-        if (!e.has_drop() || e.drop().taken) {
-            continue;
-        }
-        const glm::vec3 d = e.drop().pos - p;
-        if (glm::length(glm::vec2(d.x, d.z)) < 1.5f) {
-            e.consume_drop();
-            ++bones_collected_;
-            std::printf("unavoidable: bone collected (%d total)\n",
-                        bones_collected_);
-        }
-    }
-}
-
-glm::vec3 App::player_velocity() const {
-    // Скорость капсулы игрока (для «слуха бега» врагов): Box3D отдаёт
-    // линейную скорость тела. На спящем теле — нули.
-    if (!b3Body_IsValid(player_.body())) {
-        return glm::vec3(0.0f);
-    }
-    const b3Vec3 v = b3Body_GetLinearVelocity(player_.body());
-    return glm::vec3(static_cast<float>(v.x), static_cast<float>(v.y),
-                     static_cast<float>(v.z));
 }
 
 void App::shutdown() {
@@ -360,14 +269,313 @@ void App::poll_events() {
     }
 }
 
+bool App::mouse_world_point(const InputState& in, glm::vec3* out) {
+    // Ортокамера: пиксель мыши → NDC → (proj*view)⁻¹ → точка на луче
+    // взгляда; пересечение с плоскостью пола y=0 даёт мировую точку.
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window_, &w, &h);
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+    const glm::vec4 ndc(2.0f * in.mouse_x / static_cast<float>(w) - 1.0f,
+                        1.0f - 2.0f * in.mouse_y / static_cast<float>(h),
+                        -1.0f, 1.0f);   // z: ближняя плоскость NDC
+    const glm::mat4 inv_pv = glm::inverse(scene_.camera().projection()
+                                          * scene_.camera().view());
+    const glm::vec4 world4 = inv_pv * ndc;
+    const glm::vec3 pworld(world4.x, world4.y, world4.z);
+    const glm::vec3 dir = scene_.camera().target() - scene_.camera().eye();
+    if (std::fabs(dir.y) < 1e-4f) {
+        return false;   // взгляд горизонтален — пол не встретим
+    }
+    const float t = -pworld.y / dir.y;
+    if (t < 0.0f) {
+        return false;   // пол позади луча (ракурс сверху — не бывает)
+    }
+    *out = pworld + dir * t;
+    return true;
+}
+
+void App::apply_strike(const StrikeEvent& strike) {
+    // Событие удара: цели — тела из resolve_strike. Ищутся по body id
+    // по манекенам и врагам. Деспауненные (мертвы) в хитбокс не попадают —
+    // тела в мире нет. Отброс ДО урона: take_hit может деспаунить тело.
+    const glm::vec3 from = player_.render_position();
+    for (int i = 0; i < strike.count; ++i) {
+        for (CombatDummy& d : dummies_) {
+            if (B3_ID_EQUALS(d.body(), strike.bodies[i])) {
+                glm::vec3 kick = d.render_position() - from;
+                kick.y = 0.0f;
+                if (glm::dot(kick, kick) > 1e-8f) {
+                    apply_kick(d.body(), glm::normalize(kick),
+                              strike.profile.kick_speed);
+                }
+                d.take_hit(physics_, strike.profile.damage);
+            }
+        }
+        for (Enemy& e : enemies_) {
+            if (!e.alive() || !e.has_body()) {
+                continue;   // мёртвый задет быть не может
+            }
+            if (!B3_ID_EQUALS(e.body(), strike.bodies[i])) {
+                continue;
+            }
+            glm::vec3 kick = e.render_position() - from;
+            kick.y = 0.0f;
+            if (glm::dot(kick, kick) > 1e-8f) {
+                apply_kick(e.body(), glm::normalize(kick),
+                           strike.profile.kick_speed);
+            }
+            if (e.take_hit(physics_, strike.profile.damage)) {
+                std::printf("unavoidable: враг (%s) убит — кость-дроп\n",
+                            e.profile().model_name);
+            }
+        }
+    }
+}
+
+void App::update_enemies(float dt) {
+    // Этап 6: шаг врагов — урон/отброс игроку пишут они сами (out-параметры),
+    // HP и смерть — здесь. Скорость игрока — для «слышал бег».
+    const b3Vec3 b3v = b3Body_GetLinearVelocity(player_.body());
+    const glm::vec3 ppos = player_.render_position();
+    const glm::vec3 pvel(b3v.x, b3v.y, b3v.z);
+
+    for (Enemy& e : enemies_) {
+        float dmg = 0.0f;
+        bool kick = false;
+        e.fixed_update(physics_, dt, ppos, pvel, dmg, kick);
+        if (dmg > 0.0f) {
+            player_hp_ -= dmg;
+            std::printf("unavoidable: урон игроку %.0f (hp %.0f)\n",
+                        dmg, player_hp_);
+        }
+        if (kick) {
+            // Отброс — от врага прочь (тяжёлый толкает, GDD §5.2).
+            glm::vec3 away = ppos - e.render_position();
+            away.y = 0.0f;
+            if (glm::dot(away, away) > 1e-8f) {
+                apply_kick(player_.body(), glm::normalize(away),
+                           e.profile().kick_speed);
+            }
+        }
+    }
+
+    if (player_hp_ <= 0.0f) {
+        respawn_player();
+    }
+}
+
+void App::respawn_player() {
+    // Смерть: труп со всем лутом по GDD — пост-MVP; сейчас возврат на спавн
+    // с полным HP (инвентарь НЕ теряем — честно предупредили в devlog).
+    player_hp_ = kPlayerMaxHp;
+    b3Pos p;
+    p.x = player_spawn_.x;
+    p.y = player_spawn_.y;
+    p.z = player_spawn_.z;
+    b3Body_SetTransform(player_.body(), p, b3Quat_identity);
+    b3Body_SetLinearVelocity(player_.body(), b3Vec3{0.0f, 0.0f, 0.0f});
+    std::printf("unavoidable: смерть — возврат на спавн (hp %.0f)\n", player_hp_);
+}
+
+void App::try_search_loot() {
+    const glm::vec3 pos = player_.render_position();
+
+    // 1) Кости-дроп врагов (этап 6): подбор в тот же радиус E — валюта
+    // бартера падает В инвентарь (костям не нужен отдельный «предмет на
+    // полу», одна кость = один дроп по GDD).
+    for (Enemy& e : enemies_) {
+        if (!e.has_drop() || e.drop().taken) {
+            continue;
+        }
+        if (glm::length(glm::vec2(e.drop().pos.x - pos.x,
+                                  e.drop().pos.z - pos.z)) > kInteractRadius) {
+            continue;
+        }
+        ItemStack bones{ItemId::Bone, 1};
+        if (inventory_.add(bones)) {
+            e.consume_drop();
+            pickup_feed_.push(ItemId::Bone, 1);   // этап 7.4: тост подбора
+            std::printf("unavoidable: подобрана кость (в инвентаре: %d)\n",
+                        inventory_.count(ItemId::Bone));
+            return;
+        }
+        std::printf("unavoidable: инвентарь полон — кость осталась\n");
+        return;   // кость рядом, но не влезла — точку лута не трогаем
+    }
+
+    // 2) Обыск точки лута (этап 7): ролл от сида + перенос в инвентарь.
+    const int idx = loot_run_.nearest_within(pos, kInteractRadius);
+    if (idx < 0) {
+        return;   // рядом нечего обыскивать
+    }
+    // Голод (жалость при <30%) — система этапов 8+; хук готов.
+    const LootContext ctx{1.0f};
+
+    LootPoint& p = loot_run_.point(static_cast<std::size_t>(idx));
+    LootTable::ensure_rolled(p, run_seed_, static_cast<std::uint32_t>(idx), ctx);
+    if (!p.searched) {
+        if (p.contents.empty()) {
+            std::printf("unavoidable: обыск (%s): пусто\n",
+                        loot_category_name(p.category));
+        } else {
+            std::printf("unavoidable: обыск (%s):", loot_category_name(p.category));
+            for (const ItemStack& st : p.contents) {
+                std::printf(" %s x%d", item_def(st.item).name, st.count);
+            }
+            std::printf("\n");
+        }
+    }
+    // Этап 7.4: снапшот содержимого ДО search — дифф с остатком даёт, что
+    // РЕАЛЬНО перешло в инвентарь (частичный перенос при полном инвентаре
+    // покажет честные числа), без изменения API LootRun::search.
+    const std::vector<ItemStack> before_search = p.contents;
+    const int moved = loot_run_.search(static_cast<std::size_t>(idx),
+                                       run_seed_, ctx, inventory_);
+    if (moved == 0 && !loot_run_.point(static_cast<std::size_t>(idx)).contents.empty()) {
+        std::printf("unavoidable: инвентарь полон — остаток остался в точке\n");
+    }
+    for (const PickupDiff& d : diff_loot_taken(before_search, p.contents)) {
+        pickup_feed_.push(d.item, d.added);   // этап 7.4: тосты подбора
+    }
+}
+
+void App::handle_inventory_input(const InputState& in) {
+    SlotRef s{};
+    const bool hit = inv_slot_at(in.mouse_x, in.mouse_y, inventory_, &s);
+    if (!hit) {
+        return;
+    }
+    // ЛКМ — взять/положить: пустая «рука мыши» берёт ячейку целиком;
+    // занятая кладёт (доливка стака / свап, остаток остаётся в руке).
+    if (in.pressed[act(Action::AttackLight)]) {
+        if (cursor_stack_.empty()) {
+            cursor_stack_ = inventory_.take(s);
+        } else {
+            inventory_.put(s, cursor_stack_);
+        }
+        return;
+    }
+    // ПКМ — использовать/экипировать (расходник/рука — см. Inventory::use).
+    if (in.pressed[act(Action::AttackHeavy)]) {
+        const ItemId used = inventory_.slot(s).valid()
+            ? inventory_.slot(s).item : ItemId::None;
+        switch (inventory_.use(s)) {
+            case Inventory::UseResult::Consumed:
+                std::printf("unavoidable: использовано: %s\n",
+                            item_def(used).name);
+                // Бинт лечит (этап 7.1: HP-бар героя уже есть — этап 6).
+                // Паёк: голод — этап 8+, еда «в стол» пока без эффекта.
+                if (used == ItemId::Bandage) {
+                    player_hp_ = std::min(kPlayerMaxHp, player_hp_ + kBandageHeal);
+                    std::printf("unavoidable: бинт: hp %.0f\n", player_hp_);
+                }
+                break;
+            case Inventory::UseResult::Equipped:
+                std::printf("unavoidable: взято в руку\n");
+                break;
+            case Inventory::UseResult::Unequipped:
+                std::printf("unavoidable: убрано в сетку\n");
+                break;
+            case Inventory::UseResult::NoSpace:
+                std::printf("unavoidable: некуда (сетка полна)\n");
+                break;
+            case Inventory::UseResult::NotUsable:
+                break;   // пусто/книга/материалы — молча
+        }
+    }
+}
+
+void App::synthetic_lmb_click() {
+    // Этап 7.3, --ci-lmb: клик «внутрь» инвентаря — центр ячейки (0,0)
+    // (геометрия InvUiGeom: margin + cell/2). События проходят через
+    // Input::handle_event — путь живого клика (панель/бой видят их как
+    // настоящие). До этого — синтетический MOVE с той же позицией,
+    // чтобы хит-тест панели попал в ячейку, а не в (0,0) окна.
+    SDL_Event move{};
+    move.type = SDL_EVENT_MOUSE_MOTION;
+    move.motion.x = InvUiGeom::margin_x + InvUiGeom::cell * 0.5f;
+    move.motion.y = InvUiGeom::margin_y + InvUiGeom::cell * 0.5f;
+    input_.handle_event(move);
+
+    SDL_Event down{};
+    down.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    down.button.button = SDL_BUTTON_LEFT;
+    input_.handle_event(down);
+    SDL_Event up{};
+    up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    up.button.button = SDL_BUTTON_LEFT;
+    input_.handle_event(up);
+}
+
+void App::fill_demo_inventory() {
+    // Этап 7.2: контрольный набор для CI-снимка оверлея — все 11 типов
+    // (каждая иконка обязана появиться в кадре) + стаки разной полноты,
+    // чтобы бар заполнения читался. Раскладка детерминирована: put() в
+    // пустую ячейку кладёт всё.
+    const struct DemoItem {
+        ItemId id;
+        int n;
+        SlotRef slot;
+    } items[] = {
+        {ItemId::Ration, 3, SlotRef{InvArea::Grid, 0}},
+        {ItemId::Bandage, 2, SlotRef{InvArea::Grid, 1}},
+        {ItemId::Bone, 5, SlotRef{InvArea::Grid, 2}},
+        {ItemId::Stick, 2, SlotRef{InvArea::Grid, 3}},
+        {ItemId::Rag, 4, SlotRef{InvArea::Grid, 4}},
+        {ItemId::SkillBook, 1, SlotRef{InvArea::Grid, 5}},
+        {ItemId::Club, 1, SlotRef{InvArea::Grid, 6}},
+        {ItemId::Knife, 1, SlotRef{InvArea::Grid, 7}},
+        {ItemId::Rope, 2, SlotRef{InvArea::Grid, 8}},
+        {ItemId::Leather, 1, SlotRef{InvArea::Grid, 9}},
+        {ItemId::Torch, 1, SlotRef{InvArea::Hands, 0}},
+    };
+    for (const DemoItem& d : items) {
+        ItemStack st{d.id, d.n};
+        inventory_.put(d.slot, st);
+    }
+    std::printf("unavoidable: inv-demo: %d предметов в инвентаре\n",
+                inventory_.used_grid_slots() + 1);
+}
+
 void App::update(const InputState& in, float dt) {
     // Зум камеры: щелчки колеса, накопленные с прошлого update.
     if (in.wheel != 0) {
         scene_.camera().zoom(in.wheel);
     }
 
-    // Этап 5: прицел — курсор в мировую точку на полу. Луч = цель − глаз
-    // (ортокамера: все точки экрана уходят параллельно взгляду).
+    // Этап 7.4: лента тостов подбора стареет фиксированным шагом (tick
+    // удаляет протухшие — рендер каждый кадр рисует только живое).
+    pickup_feed_.tick(dt);
+
+    // Этап 7: E — обыск ближайшей точки лута / подбор кости.
+    if (in.pressed[act(Action::Interact)]) {
+        try_search_loot();
+    }
+    // Этап 7: I — панель инвентаря поверх сцены.
+    if (in.pressed[act(Action::Inventory)]) {
+        inv_open_ = !inv_open_;
+    }
+    if (inv_open_) {
+        handle_inventory_input(in);
+    }
+
+    // Этап 7.3: панель открыта — ЛКМ/ПКМ принадлежат инвентарю, не бою.
+    // Раньше клик по ячейке шёл И в handle_inventory_input, И в Player
+    // — стамина тратилась и стартовал замах («нажимаю ЛКМ в инвентаре —
+    // тратится стамина»). Копия InputState с обнулёнными атаками уходит в
+    // Player; движение/спринт/прицел работают как в Diablo (панель не
+    // замораживает героя), клик по ячейке — событие панели.
+    InputState in_combat = in;
+    if (inv_open_) {
+        in_combat.held[act(Action::AttackLight)] = false;
+        in_combat.held[act(Action::AttackHeavy)] = false;
+        in_combat.pressed[act(Action::AttackLight)] = false;
+        in_combat.pressed[act(Action::AttackHeavy)] = false;
+    }
+
+    // Этап 5: прицел — курсор в мировую точку на полу.
     glm::vec3 aim(0.0f, 0.0f, -1.0f);
     {
         glm::vec3 world;
@@ -382,70 +590,35 @@ void App::update(const InputState& in, float dt) {
         }
     }
 
-    // Игрок: ввод → скорость (direct velocity). Базис камеры передаём
-    // явно — WASD интерпретируется относительно взгляда (этап 2.2);
-    // aim — «куда бить» (этап 5).
-    player_.fixed_update(in, physics_,
+    // Игрок: ввод → скорость; aim — «куда бить» (этап 5). Этап 7.3: ввод —
+    // отфильтрованная копия (панель инвентаря ест клики атак).
+    player_.fixed_update(in_combat, physics_,
                          scene_.camera().forward_xz(),
                          scene_.camera().right_xz(), aim, dt);
 
-    // Этап 5: событие удара этого шага → манекени (урон + отброс).
-    // Фронт-семантика: count > 0 только в шаг страйка.
+    // Этап 5→6: событие удара этого шага → манекены И враги.
     if (player_.consume_strike().count > 0) {
-        apply_strike_to_dummies(player_.consume_strike());
-        apply_strike_to_enemies(player_.consume_strike());
+        apply_strike(player_.consume_strike());
     }
 
-    // Этап 6: ФСМ врагов — патруль/погоня/атака/возврат. Урон игроку
-    // (замах кончился, игрок в досягаемости) приходит из Enemy; HP
-    // игрока — в GDD §5 «бой», урон/смерть героя переносим честно
-    // (этап 4+: смерть = труп с лутом, пока — урон в консоль/HUD-число).
-    for (Enemy& e : enemies_) {
-        float damage = 0.0f;
-        bool kick = false;
-        e.fixed_update(physics_, dt, player_.render_position(),
-                       player_velocity(), damage, kick);
-        if (damage > 0.0f) {
-            player_hp_ -= damage;
-            std::printf("unavoidable: player hit by enemy: -%.0f hp (now %.0f)\n",
-                        damage, player_hp_);
-            if (kick) {
-                // Отброс игрока от врага (GDD §5.2: тяжёлый сбивает
-                // с ног массой) — импульс по направлению «враг→игрок».
-                const glm::vec3 away =
-                    glm::normalize(player_.render_position() - e.render_position());
-                apply_kick(player_.body(), away, kEnemyHeavy.kick_speed);
-            }
-        }
-    }
-
-    // Этап 6: подбор костей (E рядом с дропом) — валюта бартера.
-    try_pickup_bones(in);
-
-    // R — хилка манекеней: по-быстрому переиграть серию ударов
-    // (тренировка без перезапуска). R не в GDD-карте — добавили как
-    // debug-действие этапа 5 (см. input.cpp: RespawnDummies).
-    // 5.2: мёртвые деспаунены — respawn ПЕРЕСОЗДАЁТ тела на спавне.
-    if (in.pressed[static_cast<std::size_t>(Action::RespawnDummies)]) {
+    // R — хилка манекеней (debug этапа 5; врагов R не чинит: «настоящие»).
+    if (in.pressed[act(Action::RespawnDummies)]) {
         for (CombatDummy& d : dummies_) {
             d.respawn(physics_);
         }
     }
 
+    // Этап 6: враги (урон игроку, смерть, память целей).
+    update_enemies(dt);
+
     physics_.step(dt, kSubSteps);
 
-    // Камера следует за героем В FIXED-ШАГЕ, не в render: сглаживание —
-    // часть симуляции (Fix Your Timestep), иначе скорость камеры плывёт
-    // с fps (render-альфа в цикле) и в скриншот-прогреве с alpha=0 камера
-    // не сходилась вовсе (поймано пиксель-чеком этапа 3: герой внутри
-    // хижины рисовался у верхней кромки — камера осталась в (0,0,0)).
+    // Камера следует за героем В FIXED-ШАГЕ (Fix Your Timestep; поймано
+    // пиксель-чеком этапа 3 — см. devlog).
     scene_.camera().update_follow(dt, player_.render_position());
 
     // Diablo-скрытие по ПЕРЕКРЫТИЮ (ревью 3.1): стена между камерой и
-    // героем перекрывает героя → рендер рисует стаб (0.5 м) вместо
-    // стены, крыша скрыта. Луч герой→глаз текущего шага (камера только
-    // что обновлена). Физика скрытия не видит: стены на месте.
-    // --no-hide: сброс (A/B-верификация скриншотами).
+    // героем перекрывает героя → рендер рисует стаб, крыша скрыта.
     if (!no_hide_) {
         zone_->update_occlusion(player_.render_position(),
                                 scene_.camera().eye());
@@ -457,99 +630,173 @@ void App::update(const InputState& in, float dt) {
 }
 
 void App::render() {
-    // Позиция игрока из физики → модельная матрица (масштаб — габариты
-    // капсулы, а не единичный куб: силуэт 0.7×1.7×0.7 м). Вращения нет —
-    // motion-локи держат капсулу вертикально.
+    // Позиция игрока из физики → модельная матрица (бокс-силуэт 0.7×1.7×0.7).
     const glm::vec3 pos = player_.render_position();
     const glm::vec3 half = player_.render_half_extents();
     glm::mat4 model = glm::translate(glm::mat4(1.0f), pos);
     model = glm::scale(model, half * 2.0f);
 
-    // Скелеты-манекены (5.1) + враги-скелеты (6): сет в SceneRender
-    // ПЕРЕД draw() — рисуются внутри кадра после пропов (боксы до
-    // draw() глохли в glClear). Yaw — лицом к игроку: манекен
-    // «реагирует», враг в Attack и так повёрнут (face_to), в погоне —
-    // лицом по ходу; для простоты сету задаём «лицом к игроку».
-    // 5.2: мёртвые НЕ РИСУЮТСЯ И НЕ ПОЛУЧАЮТ ПОЛОСКУ — деспаун из
-    // физики означает «тела нет»: ни меша, ни HP, ни тени удара.
-    // 6: дроп-кости рисуются МЕШАМИ на полу (взятая — исчезает).
+    // Сет врагов/манекенов/дропов для SceneRender — ДО draw() (рисуются
+    // внутри кадра). Yaw: в атаке — лицом к игроку; в остальном — по
+    // фактическому движению (враг сам повороты не хранит, ревью 6).
     {
-        constexpr int kMaxSkels = kDummyCount + kEnemyCount;
-        SceneRender::Skeleton skels[kMaxSkels];
-        float hp01[kMaxSkels];
-        bool alive[kMaxSkels];
+        SceneRender::Skeleton skels[kEnemyCount + kDummyCount];
+        glm::vec3 positions[kEnemyCount + kDummyCount];   // этап 7.2: ховер
+        float hp01[kEnemyCount + kDummyCount];
+        bool alive[kEnemyCount + kDummyCount];
         int visible = 0;
+
+        for (int i = 0; i < kEnemyCount; ++i) {
+            Enemy& e = enemies_[i];
+            if (!e.alive() || !e.has_body()) {
+                enemy_prev_[i] = e.render_position();
+                continue;   // мёртв — ни меша, ни полоски (деспаун)
+            }
+            const glm::vec3 now = e.render_position();
+            glm::vec3 moved = now - enemy_prev_[i];
+            moved.y = 0.0f;
+            float yaw = std::atan2(moved.x, moved.z);
+            if (glm::dot(moved, moved) < 1e-8f ||
+                e.state() == EnemyState::Attack) {
+                // Стоит (или бьёт) — лицом к игроку.
+                const glm::vec3 to_p = pos - now;
+                yaw = std::atan2(to_p.x, to_p.z);
+            }
+            enemy_prev_[i] = now;
+            skels[visible].model = enemy_models_[i];
+            skels[visible].position = now;
+            skels[visible].yaw = yaw;
+            positions[visible] = now;
+            hp01[visible] = e.hp() / e.profile().max_hp;
+            alive[visible] = e.alive();
+            ++visible;
+        }
         for (int i = 0; i < kDummyCount; ++i) {
             if (!dummies_[i].has_body()) {
                 continue;   // умер — исчез
             }
-            skels[visible].model = skel_model_;
+            skels[visible].model = dummy_model_;
             skels[visible].position = dummies_[i].render_position();
             const glm::vec3 to_player = pos - skels[visible].position;
             skels[visible].yaw = std::atan2(to_player.x, to_player.z);
+            positions[visible] = skels[visible].position;
             hp01[visible] = dummies_[i].hp() / CombatDummy::kMaxHp;
             alive[visible] = dummies_[i].alive();
             ++visible;
         }
-        // Этап 6: враги — модели по типу (melee/heavy/ranged).
-        static constexpr int kModelOf[kEnemyCount] = {0, 0, 0, 1, 2};
-        for (int i = 0; i < kEnemyCount; ++i) {
-            if (!enemies_[i].has_body()) {
-                continue;   // умер — исчез (кость-дроп осталась)
-            }
-            skels[visible].model = enemy_models_[kModelOf[i]];
-            skels[visible].position = enemies_[i].render_position();
-            const glm::vec3 to_player = pos - skels[visible].position;
-            skels[visible].yaw = std::atan2(to_player.x, to_player.z);
-            hp01[visible] = enemies_[i].hp() / enemies_[i].profile().max_hp;
-            alive[visible] = enemies_[i].alive();
-            ++visible;
-        }
-        // Этап 6 (ревью: «полоска хп только при наведении курсора»):
-        // точка пола под мышью — фокус полосок HP. mouse_world_point
-        // использует ПОСЛЕДНИЙ ввод (input_.state()); NaN в Y = мышь
-        // вне пола/луч мимо — полосок нет вовсе.
-        glm::vec3 focus(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
-        {
-            glm::vec3 world;
-            if (mouse_world_point(input_.state(), &world)) {
-                focus = world;
-            }
-        }
-        scene_.set_skeletons(skels, hp01, alive, visible, focus);
 
-        // Дроп-кости (6): череп-трофей на полу, пока не подобран E.
-        for (const Enemy& e : enemies_) {
-            if (e.has_drop() && !e.drop().taken && bone_model_ != nullptr) {
-                // ~30 см: модель skull01 — натуральная скелет-голова
-                // ~1.5 м поперёк (ревью юзера: «череп огромный»).
-                const float span = std::max(bone_model_->bounds_max.x -
-                                                bone_model_->bounds_min.x,
-                                            bone_model_->bounds_max.z -
-                                                bone_model_->bounds_min.z);
-                const float bone_scale = span > 1e-3f ? 0.30f / span : 1.0f;
-                // На ПОЛУ: дроп-поза = центр капсулы врага (y до 1.8
-                // при смерти в прыжке/осадке) — иначе кость «висела в
-                // воздухе» на высоте врага (ловлено CI-снимком: кость
-                // рисовалась поверх меша врага и терялась в нём).
-                glm::vec3 bone_pos = e.drop().pos;
-                bone_pos.y = 0.0f;
-                scene_.add_transient_prop(bone_model_, bone_pos, bone_scale);
+        // Этап 7.2: скелет под курсором — ХП виден над ним (даже у здорового,
+        // «раньше было — вернули»). Радиус ~0.85 м в пикселях (зажат 20..80:
+        // зум 0.4..2.5), курсор — реальный либо заданный --mouse-x/y (CI).
+        int hovered = -1;
+        {
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(window_, &w, &h);
+            if (w > 0 && h > 0 && visible > 0) {
+                const glm::mat4 pv = scene_.camera().projection() *
+                                     scene_.camera().view();
+                const float ppm = static_cast<float>(w) /
+                    (2.0f * Camera::kBaseHalfWidth * scene_.camera().zoom_level());
+                const float radius = glm::clamp(0.85f * ppm, 20.0f, 80.0f);
+                const float mx = forced_mouse_ ? forced_mouse_x_
+                                               : input_.state().mouse_x;
+                const float my = forced_mouse_ ? forced_mouse_y_
+                                               : input_.state().mouse_y;
+                hovered = pick_hovered_skeleton(pv, mx, my, w, h, positions,
+                                                visible, radius);
+                // CI-верификация ховера (однократно, флаг ставится перед
+                // финальным кадром в screenshot-режиме): печатаем экранные
+                // позиции скелетов — куда навести --mouse-x/y следующим
+                // прогоном, и попал ли ховер.
+                if (dump_skeleton_screen_) {
+                    dump_skeleton_screen_ = false;
+                    std::printf("unavoidable: skeleton screen positions "
+                                "(%d visible, cursor %.0fx%.0fy):\n", visible,
+                                mx, my);
+                    for (int i = 0; i < visible; ++i) {
+                        const glm::vec4 clip = pv * glm::vec4(
+                            positions[i].x, positions[i].y + 0.9f,
+                            positions[i].z, 1.0f);
+                        const float sx = (clip.x / clip.w * 0.5f + 0.5f) * w;
+                        const float sy = (0.5f - clip.y / clip.w * 0.5f) * h;
+                        std::printf("unavoidable: skeleton %d: %.0f %.0f"
+                                    "%s\n", i, sx, sy,
+                                    i == hovered ? "  <- hover" : "");
+                    }
+                }
             }
+        }
+        scene_.set_skeletons(skels, hp01, alive, visible, hovered);
+
+        // Кости-дроп (этап 6): черепа на местах смертей, не подобранные.
+        glm::vec3 drops[kEnemyCount];
+        int drop_count = 0;
+        for (Enemy& e : enemies_) {
+            if (e.has_drop() && !e.drop().taken) {
+                drops[drop_count++] = e.drop().pos;
+            }
+        }
+        scene_.set_drops(drops, drop_count);
+    }
+
+    // Подсветка ближайшей обыскиваемой точки лута (этап 7.1): «что E
+    // сейчас обыщет» — читается без текста (текст — HUD этапа 9).
+    {
+        glm::vec3 hint(0.0f);
+        const int idx = loot_run_.nearest_within(pos, kInteractRadius);
+        if (idx >= 0) {
+            hint = loot_run_.point(static_cast<std::size_t>(idx)).pos;
+            scene_.set_loot_hint(&hint);
+        } else {
+            scene_.set_loot_hint(nullptr);
         }
     }
 
-    // HUD-полоска стамины (этап 4): доля бака + флаг гистерезиса.
-    // Этап 6: рядом (выше) — HP игрока: урон врагов виден на экране.
-    const float stamina01 = player_.stamina() / player_.tuning().stamina_max;
-    scene_.draw(model, zone_.get(), stamina01, player_.exhausted(),
-                player_hp_ / kPlayerMaxHp);
+    scene_.draw(model, zone_.get());
+
+    // HUD (этап 4+6): полоски HP и стамины поверх сцены.
+    {
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(window_, &w, &h);
+        if (w > 0 && h > 0) {
+            scene_.draw_hud(player_hp_ / kPlayerMaxHp,
+                            player_.stamina() / player_.tuning().stamina_max,
+                            player_.exhausted(),
+                            static_cast<std::size_t>(w),
+                            static_cast<std::size_t>(h));
+            // Этап 7.3: ХП-бары врагов/манекенов — тем же 2D-стилем, что и
+            // полоски героя, над головой (видимость: наведённый/раненый).
+            scene_.draw_skeleton_hp(static_cast<std::size_t>(w),
+                                    static_cast<std::size_t>(h));
+            // Этап 7.4: тосты подбора — правый верхний угол, поверх HUD и
+            // ДО инвентарь-оверлея (панель модальна и лежит поверх всего).
+            scene_.draw_pickup_toasts(pickup_feed_,
+                                      static_cast<std::size_t>(w),
+                                      static_cast<std::size_t>(h));
+        }
+    }
+
+    // Этап 7: инвентарь-оверлей поверх сцены (I).
+    if (inv_open_) {
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(window_, &w, &h);
+        if (w > 0 && h > 0) {
+            // CI: курсор снимка (--mouse-x/y) действует и на оверлей —
+            // стаки «в руке мыши» и хайлайт ячеек рисуются по нему.
+            const float mx = forced_mouse_ ? forced_mouse_x_
+                                           : input_.state().mouse_x;
+            const float my = forced_mouse_ ? forced_mouse_y_
+                                           : input_.state().mouse_y;
+            scene_.draw_inventory_overlay(inventory_, cursor_stack_, mx, my,
+                                          static_cast<std::size_t>(w),
+                                          static_cast<std::size_t>(h));
+        }
+    }
     SDL_GL_SwapWindow(window_);
 }
 
 void App::loop() {
-    // Fix Your Timestep: аккумулятор + капитуляция (max 5 шагов за кадр,
-    // чтобы не попасть в spiral of death после долгого фриза).
+    // Fix Your Timestep: аккумулятор + капитуляция (max 5 шагов за кадр).
     double accumulator = 0.0;
     std::uint64_t prev = SDL_GetPerformanceCounter();
     const double freq = static_cast<double>(SDL_GetPerformanceFrequency());
@@ -572,26 +819,19 @@ void App::loop() {
             ++steps;
         }
 
-        // Сглаженный FPS в заголовке окна — отладочный инструмент этапа.
+        // Сглаженный FPS в заголовке; hp/st — цифрой дублируют полоски
+        // («!» = красная фаза стамины — бак был в ноль).
         stats_.frame++;
         const double inst_fps = frame_time > 0.0 ? 1.0 / frame_time : 0.0;
         stats_.fps = stats_.fps == 0.0 ? inst_fps : 0.95 * stats_.fps + 0.05 * inst_fps;
         if (stats_.frame % 60 == 0) {
-            // Стамина в заголовке — дублирует полоску HUD цифрой:
-            // «st 84» / «st 7!»: восклицание = красная фаза (бак был
-            // в ноль, медленный реген до середины шкалы).
-            char stamina_label[16];
-            std::snprintf(stamina_label, sizeof(stamina_label), "st %.0f%s",
-                          player_.stamina(),
-                          player_.exhausted() ? "!" : "");
-            // Маркер сборки в титуле: этап 5 — боёвка (ЛКМ/ПКМ удары
-            // по курсору, манекены, R — хилка).
-            // Фазы удара в титул не пишем — их видно движением/полоской.
-            char title[96];
+            char title[112];
             std::snprintf(title, sizeof(title),
-                          "unavoidable — stage 5 | %.1f fps | zoom %.2f | %s%s%s",
+                          "unavoidable — stage 7+6 | %.1f fps | zoom %.2f | "
+                          "hp %.0f | st %.0f%s%s%s",
                           stats_.fps, scene_.camera().zoom_level(),
-                          stamina_label,
+                          player_hp_, player_.stamina(),
+                          player_.exhausted() ? "!" : "",
                           player_.crouching() ? " | crouch" : "",
                           player_.grounded() ? " | ground" : "");
             SDL_SetWindowTitle(window_, title);
@@ -603,22 +843,34 @@ void App::loop() {
 }
 
 int App::run(int argc, char** argv) {
-    // Разбор аргументов: --screenshot=<путь> — CI-режим верификации рендера;
-    // --spawn=<имя> — точка спавна из зоны (для скриншотов «внутри дома»);
-    // --no-hide — отключить Diablo-скрытие стен (A/B-верификация: разница
-    // кадров «внутри» с/без флага = вклад скрытия, ничего больше).
+    // Разбор аргументов (см. app.h run-комментарий).
     for (int i = 1; i < argc; ++i) {
         if (std::strncmp(argv[i], "--screenshot=", 13) == 0) {
             screenshot_mode_ = true;
             screenshot_path_ = argv[i] + 13;
         } else if (std::strncmp(argv[i], "--spawn=", 8) == 0) {
             spawn_name_ = argv[i] + 8;
+        } else if (std::strncmp(argv[i], "--seed=", 7) == 0) {
+            run_seed_ = std::strtoull(argv[i] + 7, nullptr, 0);
+        } else if (std::strncmp(argv[i], "--inv-open", 10) == 0) {
+            start_inv_open_ = true;
+        } else if (std::strncmp(argv[i], "--mouse-x=", 10) == 0) {
+            forced_mouse_x_ = static_cast<float>(std::atof(argv[i] + 10));
+            forced_mouse_ = true;
+        } else if (std::strncmp(argv[i], "--mouse-y=", 10) == 0) {
+            forced_mouse_y_ = static_cast<float>(std::atof(argv[i] + 10));
+            forced_mouse_ = true;
+        } else if (std::strncmp(argv[i], "--inv-demo", 10) == 0) {
+            inv_demo_ = true;
+        } else if (std::strncmp(argv[i], "--toast-demo", 12) == 0) {
+            toast_demo_ = true;   // этап 7.4: контрольные тосты подбора
+        } else if (std::strncmp(argv[i], "--ci-lmb", 8) == 0) {
+            ci_lmb_ = true;
         } else if (std::strncmp(argv[i], "--no-hide", 9) == 0) {
             no_hide_ = true;
         } else if (std::strncmp(argv[i], "--kill-dummies", 14) == 0) {
             kill_dummies_ = true;
-        } else if (std::strncmp(argv[i], "--kill-enemies", 15) == 0) {
-            // Этап 6: кадр с дропом-черепом (проверка масштаба кости).
+        } else if (std::strncmp(argv[i], "--kill-enemies", 14) == 0) {
             kill_enemies_ = true;
         }
     }
@@ -628,55 +880,54 @@ int App::run(int argc, char** argv) {
         shutdown();
         return 1;
     }
-    std::printf("unavoidable: stage 5 running (fixed dt=%.4f, substeps=%d)\n",
-                kFixedDt, kSubSteps);
+    std::printf("unavoidable: stage 7+6 running (seed %llu, fixed dt=%.4f, "
+                "substeps=%d)\n",
+                static_cast<unsigned long long>(run_seed_), kFixedDt,
+                kSubSteps);
 
     if (screenshot_mode_) {
-        // Прогрев: 60 фиксированных шагов — куб успевает упасть и улечься,
-        // туман и изометрия выходят на устоявшийся кадр; снимаем бэкбуфер.
+        // Прогрев: 60 фиксированных шагов — кубы осаживаются, туман и
+        // изометрия выходят на устоявшийся кадр; снимаем бэкбуфер.
+        // Этап 7.3, --ci-lmb: синтетический клик на 30-м шаге — верификация
+        // барьера инвентаря (стамина не тратится при открытой панели; без
+        // панели клик — честный удар за 10 стамины). Печать на 31-м шаге,
+        // после того как Player увидел нажатие и списал цену попытки.
         for (int i = 0; i < 60; ++i) {
             poll_events();
+            if (ci_lmb_ && i == 30) {
+                synthetic_lmb_click();
+            }
             update(input_.state(), static_cast<float>(kFixedDt));
+            if (ci_lmb_ && i == 31) {
+                std::printf("unavoidable: ci-lmb: stamina %.1f (панель %s)\n",
+                            player_.stamina(), inv_open_ ? "открыта" : "закрыта");
+            }
             render();
         }
-        // CI 5.2: добить обоих манекенов синтетическими ударами —
-        // снимок «после смерти» должен быть без скелетов и полосок.
-        // Удар = прямой take_hit (CI ставит сцену, а не гоняет стейт-
-        // машину Player: ветка проверяет рендер деспауна, не хитбоксы).
+        // CI-кадр «после боя» (--kill-*): манекены исчезают (деспаун),
+        // на местах врагов лежат кости-дроп — рендер проверяет это.
         if (kill_dummies_) {
             for (CombatDummy& d : dummies_) {
                 if (d.has_body()) {
                     d.take_hit(physics_, CombatDummy::kMaxHp);   // 100 HP
                 }
             }
-            render();
         }
-        // --kill-enemies (CI этапа 6): убить ОДНОГО ближнего врага —
-        // кадр с черепом-дропом на полу (проверка масштаба/позиции
-        // кости: ревью «череп огромный»). Ближайший к спавну мечник.
         if (kill_enemies_) {
-            Enemy* nearest = nullptr;
-            float best = 1e9f;
             for (Enemy& e : enemies_) {
                 if (e.has_body()) {
-                    const float d =
-                        glm::length(player_.render_position() - e.render_position());
-                    if (d < best) {
-                        best = d;
-                        nearest = &e;
-                    }
+                    e.take_hit(physics_, 1e6f);   // гарантированная смерть
                 }
             }
-            if (nearest != nullptr) {
-                nearest->take_hit(physics_, nearest->profile().max_hp);
-                std::printf("CI kill: enemy at (%.1f, %.1f, %.1f), drop=%d\n",
-                            nearest->render_position().x,
-                            nearest->render_position().y,
-                            nearest->render_position().z,
-                            nearest->has_drop() ? 1 : 0);
-            }
+        }
+        if (kill_dummies_ || kill_enemies_) {
             render();
         }
+        // Этап 7.2: финальный кадр перед снимком печатает экранные позиции
+        // скелетов и ховер — двухпрогонная CI-схема: первый прогон узнаёт
+        // куда навести, второй (с --mouse-x/y) снимает «ХП при наведении».
+        dump_skeleton_screen_ = true;
+        render();
         if (!save_screenshot(screenshot_path_.c_str())) {
             shutdown();
             return 1;
@@ -705,9 +956,8 @@ bool App::save_screenshot(const char* path) {
     gl::PixelStorei(GL_PACK_ALIGNMENT, 1);
     gl::ReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
 
-    // glReadPixels(GL_RGBA) кладёт байты в память как R,G,B,A. В SDL-нотации
-    // это SDL_PIXELFORMAT_ABGR8888 (R в младшем байте), а НЕ RGBA8888
-    // (там R в старшем байте, т.е. в памяти A,B,G,R — каналы перепутаются).
+    // glReadPixels(GL_RGBA) кладёт байты как R,G,B,A → в SDL-нотации это
+    // SDL_PIXELFORMAT_ABGR8888 (R в младшем байте), НЕ RGBA8888.
     SDL_Surface* surf = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_ABGR8888);
     if (surf == nullptr) {
         std::fprintf(stderr, "unavoidable: screenshot: SDL_CreateSurface: %s\n", SDL_GetError());
@@ -715,7 +965,6 @@ bool App::save_screenshot(const char* path) {
     }
 
     // Перевернуть строки: OpenGL origin — левый НИЖНИЙ угол, SDL — верхний.
-    // SDL3: пиксели поверхности — поле pixels (у CreateSurface оно writeable).
     const std::size_t row = static_cast<std::size_t>(w) * 4;
     unsigned char* dst = static_cast<unsigned char*>(surf->pixels);
     for (int y = 0; y < h; ++y) {
@@ -724,7 +973,7 @@ bool App::save_screenshot(const char* path) {
                     row);
     }
 
-    // SDL3 core умеет только BMP; PNG живёт в SDL3_image (не тянем на этапе 0).
+    // SDL3 core умеет только BMP; PNG живёт в SDL3_image (не тянем).
     std::string bmp_path = path;
     if (bmp_path.size() >= 4 && bmp_path.compare(bmp_path.size() - 4, 4, ".png") == 0) {
         bmp_path.replace(bmp_path.size() - 4, 4, ".bmp");

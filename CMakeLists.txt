@@ -109,15 +109,21 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/third_party/SDL ${CMAKE_BINARY_DIR}
 add_library(unavoidable_core STATIC
     src/app.cpp
     src/camera.cpp
-    src/combat.cpp
-    src/enemy.cpp
+    src/combat.cpp            # этап 5: боёвка (модули юзера вернулись в сборку
+    src/debug_render.cpp      # при склейке веток 4–6 с песочницей этапа 7)
+    src/enemy.cpp             # этап 6: враги
     src/glb_mesh.cpp
     src/gl_loader.cpp
     src/input.cpp
+    src/inventory.cpp
+    src/items.cpp
+    src/loot.cpp
     src/mini_json.cpp
     src/physics_world.cpp
     src/player.cpp
+    src/rng.cpp
     src/scene_render.cpp
+    src/toast.cpp            # этап 7.4: лента уведомлений подбора
     src/zone.cpp
     src/zone_build.cpp
 )
@@ -206,25 +212,67 @@ endif()
 add_test(NAME zone_test COMMAND zone_test
          ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
-# ── Stage-5 combat test: attack state machine + strike/damage/kick ─────────
-# Закрепляет механику удара: замах/откат блокируют повтор, стамина
-# платится за попытку (промах тоже), страйк в фазе Windup→Recovery
-# разрешается сферой по НАПРАВЛЕНИЮ ПРИЦЕЛА (не wishdir), манекен
-# получает урон и импульс отброса, тяжелый бьёт сильнее лёгкого.
+# ── Stage-7 loot test: сид-детерминизм, веса, жалость, инвентарь ───────────
+# Закрепляет лут/инвентарь этапа 7: reference-векторы splitmix64, один и
+# тот же сид → одинаковое наполнение (контрольная точка плана §7.2),
+# разные сиды → разный лут, веса редкостей 60/30/9/1 (+кламп пустой
+# легендарной корзины), «гарантия жалости» (голод <30% → еда ×2),
+# сетка 6×5/стаки/руки/сумка, крафт через книгу (книга не рандомится),
+# парсинг точек лута из JSON (дефолты/ошибки). Headless, как zone_test.
+add_executable(loot_test tests/loot_test.cpp)
+target_link_libraries(loot_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(loot_test PRIVATE /utf-8)
+endif()
+add_test(NAME loot_test COMMAND loot_test
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
+# ── Stage-7.2 hover test: выбор скелета под курсором (headless) ────────
+# Математика ховера (proj_view → NDC → пиксели окна, y-переворот) без
+# GL/SDL: ортокамера 20×20, скелеты в известных позициях. Покрывает
+# попадание в «грудь», радиус (внутри/за границей), ближайший из двух,
+# Y-переворот, заэкранный центр, вырожденные входы.
+add_executable(hover_test tests/hover_test.cpp)
+target_link_libraries(hover_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(hover_test PRIVATE /utf-8)
+endif()
+add_test(NAME hover_test COMMAND hover_test)
+
+# ── Stage-5 combat test: стейт-машина удара + хитбокс + манекен (headless) ─
+# Порядок шага как в App: fixed_update → step; промах платит стамину,
+# страйк бьёт по прицелу (aim), отброс/HP/деспаун — см. шапку теста.
 add_executable(combat_test tests/combat_test.cpp)
 target_link_libraries(combat_test PRIVATE unavoidable::core)
 if(MSVC)
     target_compile_options(combat_test PRIVATE /utf-8)
 endif()
 add_test(NAME combat_test COMMAND combat_test)
-# ── Stage-6 enemy test: FSM patrol→aggro→attack→return, hearing, ────
-# death=despawn+bone drop, profiles ×3 (melee/heavy/ranged).
+
+# ── Stage-6 enemy test: ФСМ врагов, профили, смерть=деспаун+дроп ───────────
 add_executable(enemy_test tests/enemy_test.cpp)
 target_link_libraries(enemy_test PRIVATE unavoidable::core)
 if(MSVC)
     target_compile_options(enemy_test PRIVATE /utf-8)
 endif()
 add_test(NAME enemy_test COMMAND enemy_test)
+
+# ── Stage-7.4 toast test: лента уведомлений подбора (headless) ──────────
+# PickupFeed: push/merge (повторный подбор доливает живой тост, плашки не
+# плодятся), вытеснение старейшего при переполнении, протухание в tick,
+# alpha-кривая (fade-in → плато → fade-out); diff_loot_taken: что реально
+# перешло в инвентарь при обыске (до/после search). Без GL/SDL, как hover.
+add_executable(toast_test tests/toast_test.cpp)
+target_link_libraries(toast_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(toast_test PRIVATE /utf-8)
+endif()
+add_test(NAME toast_test COMMAND toast_test)
+
+# ПРИМЕЧАНИЕ о tests/inventory_test.cpp: файл приехал из потерянной сессии
+# этапа 7 и зовёт API, которого нет в текущем inventory.h (add_at/move/
+# equip/…): в сборку НЕ включён — обновить или удалить при следующем
+# заходе в инвентарь (мерж 7.1, см. docs/devlog.md).
 
 # ── CI-friendly convenience: ctest summary ────────────────────────────────
 set(CTEST_OUTPUT_ON_FAILURE ON CACHE BOOL "" FORCE)
@@ -242,7 +290,8 @@ set(CTEST_OUTPUT_ON_FAILURE ON CACHE BOOL "" FORCE)
 if(MSVC)
     foreach(_unav_target
             unavoidable_core unavoidable physics_smoke player_move_test
-            glb_audit_test glb_loader_test zone_test)
+            glb_audit_test glb_loader_test zone_test loot_test
+            combat_test enemy_test hover_test toast_test)
         target_compile_definitions(${_unav_target} PRIVATE
             _CRT_SECURE_NO_WARNINGS
             NOMINMAX

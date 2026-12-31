@@ -51,6 +51,7 @@ PFNGLUNIFORMMATRIX4FVPROC UniformMatrix4fv = nullptr;
 // Этап 4: HUD-полоска (mat3x2).
 PFNGLUNIFORMMATRIX3X2FVPROC UniformMatrix3x2fv = nullptr;
 PFNGLUNIFORM3FPROC Uniform3f = nullptr;
+PFNGLUNIFORM4FPROC Uniform4f = nullptr;   // этап 7.2: RGBA-тинт спрайтов лута
 PFNGLUNIFORM1FPROC Uniform1f = nullptr;
 PFNGLUNIFORM1IPROC Uniform1i = nullptr;
 PFNGLGENTEXTURESPROC GenTextures = nullptr;
@@ -123,6 +124,7 @@ bool load_all() {
     load(UniformMatrix4fv, "glUniformMatrix4fv", ok);
     load(UniformMatrix3x2fv, "glUniformMatrix3x2fv", ok);   // HUD этапа 4
     load(Uniform3f, "glUniform3f", ok);
+    load(Uniform4f, "glUniform4f", ok);   // этап 7.2: RGBA-тинт спрайтов лута
     load(Uniform1f, "glUniform1f", ok);
     load(Uniform1i, "glUniform1i", ok);
     load(GenTextures, "glGenTextures", ok);
