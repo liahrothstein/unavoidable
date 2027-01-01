@@ -16,6 +16,10 @@
 // Этап 7.4: тосты подбора (draw_pickup_toasts) — плашки с иконкой/цветом
 // предмета и баром стака в ПРАВОМ ВЕРХНЕМ углу; UI-шейдер получил u_alpha
 // (default 1.0 — прежние непрозрачные квады не меняются).
+// Этап 7.5: модель героя hero_body (GLB) — сет на кадр через set_hero
+// (как set_skeletons): поворот к прицелу (лицо +Z), bob походки по Y,
+// присед — сплющивание по Y (scale модели стал vec3). Нет ассета —
+// прежний бокс-силуэт капсулы (этапы 1–7.4).
 //
 // Наследует конвенцию этапа 0: шейдеры в исходнике (R"GLSL"), GL-функции —
 // через gl_loader, никаких структур SDL в интерфейсе.
@@ -78,6 +82,21 @@ int pick_hovered_skeleton(const glm::mat4& proj_view, float mouse_x,
                           const glm::vec3* positions, int count,
                           float radius_px);
 
+// Этап 7.7: ховер по ВСЕМУ ТЕЛУ скелета — ноги → голова, а не одна точка
+// «грудь». Диагноз юзера: «навожусь на часть скелета ВЫШЕ НОГ — гг не
+// смотрит на него и попасть не могу»: одиночный якорь (центр капсулы
+// +0.9) терял торс/голову при отдалённом зуме, а прицел уходил в пол
+// ЗА врагом. Здесь курсор натягивается на ОТРЕЗОК (ноги→макушка) в
+// пикселях: наведение на ноги/торс/голову работает одинаково.
+// feet — точки НОГ на полу (модель стоит на них), heights — рост каждого
+// (модель/капсула), radius_px — горизонтальный «запас» в пикселях.
+// Возвращает индекс (0..count-1) или -1. Чистая математика без GL/SDL —
+// проверяется headless-тестом (tests/aim_pick_test.cpp).
+int pick_hovered_skeleton_body(const glm::mat4& proj_view, float mouse_x,
+                               float mouse_y, int win_w, int win_h,
+                               const glm::vec3* feet, const float* heights,
+                               int count, float radius_px);
+
 class Zone;
 
 class SceneRender {
@@ -90,6 +109,22 @@ public:
         glm::vec3 position{0.0f};
         float yaw = 0.0f;
     };
+
+    // Этап 7.5: сет героя на кадр — модель hero_body. position — точка НОГ
+    // на полу (y = bob походки; origin модели в ногах, у origin-центри-
+    // рованных моделей y_offset всё равно ставит пол в pos.y); yaw — куда
+    // смотрит (к прицелу, модель лицом +Z, РАДИАНЫ — контракт 7.6);
+    // scale (этап 7.6, вместо squash) — vec3-подгон ЛЮБОЙ модели под капсулу:
+    // App считает fit = рост_капсулы/рост_модели и кладёт (fit, fit*crouch,
+    // fit); модель 1.7 м в ногах → (1, crouch, 1) — как прежде.
+    // model == nullptr → прежний бокс-силуэт капсулы (совместимость без ассетов).
+    struct HeroVisual {
+        const GlbModel* model = nullptr;
+        glm::vec3 position{0.0f};
+        float yaw = 0.0f;
+        glm::vec3 scale{1.0f};
+    };
+    void set_hero(const HeroVisual& hero);
 
     // aspect — отношение сторон окна; assets_root — каталог ассетов;
     // zone — данные мира (габарит земли, пропы, дома).
@@ -187,11 +222,15 @@ private:
 
     // GLB-модель в точке (props/скелеты/дропы — один путь: translate →
     // rotateY → scale → y_offset на пол; по частям, текстуры из модели).
-    // model == nullptr — бокс-заглушка с тинтом. texture_tint (этап 7.3) —
-    // множитель АЛЬБЕДО ТЕКСТУРНОЙ модели (по умолчанию 1 — прежнее
-    // поведение); fallback_tint красит только бокс-заглушку.
+    // model == nullptr — бокс-заглушка с тинтом. scale (этап 7.5) — vec3:
+    // герою нужно сплющивание по Y (присед), остальным — uniform.
+    // Этап 7.6: yaw — РАДИАНЫ вокруг Y (atan2-математика вызывающих;
+    // пропы зоны в градусах конвертируются в draw_props на границе).
+    // texture_tint (этап 7.3) — множитель АЛЬБЕДО ТЕКСТУРНОЙ модели (по
+    // умолчанию 1 — прежнее поведение); fallback_tint красит только бокс-заглушку.
     void draw_model_at(const GlbModel* model, const glm::vec3& pos, float yaw,
-                       const glm::vec3& fallback_tint, float scale = 1.0f,
+                       const glm::vec3& fallback_tint,
+                       const glm::vec3& scale = glm::vec3(1.0f),
                        const glm::vec3& texture_tint = glm::vec3(1.0f));
 
     // Отладочная сетка 1×1 м: RGBA 64×64, процедурно (без файлов на диске).
@@ -277,6 +316,7 @@ private:
         bool hovered = false;   // этап 7.2: курсор на скелете
     };
     std::vector<SkeletonSlot> skeletons_;
+    HeroVisual hero_;   // этап 7.5: model == nullptr → бокс-фолбэк в draw()
     std::vector<glm::vec3> drops_;
     glm::vec3 loot_hint_{0.0f};
     bool loot_hint_set_ = false;

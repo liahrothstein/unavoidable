@@ -18,6 +18,9 @@
 //  * grounded-чек — рейкаст, а не контакты: контактные данные остаются
 //    стабильными у статики, но рейкаст не зависит от чередования подшагов
 //    и не считает «на земле» скользящего по стене персонажа.
+// Этап 7.5: facing_yaw к прицелу (куда смотрит — видно моделькой и
+// СТОЯ) + bob походки синусом от пройденных метров (фаза стоит вместе
+// с героем; чистая логика — тест 7 в player_move_test).
 
 #include "player.h"
 
@@ -210,6 +213,28 @@ void Player::fixed_update(const InputState& in, PhysicsWorld& world,
     vel.x += (wish.x * target_speed - vel.x) * k;
     vel.z += (wish.z * target_speed - vel.z) * k;
     b3Body_SetLinearVelocity(body_, vel);
+
+    // ── Этап 7.5: куда смотрит герой + bob походки ─────────────────
+    // Facing — к ПРИЦЕЛУ (aim_dir = курсор→пол от героя, App передаёт
+    // каждый шаг): удар идёт туда же (этап 5, resolve по aim) — модель
+    // показывает направление удара и СТОЯ (запрос юзера: «не видно,
+    // куда он смотрит»). Вырожденный прицел (курсор «на герое», нулевой
+    // вектор) — держим прошлый yaw: не дёргаемся на месте. Конвенция —
+    // как у врагов (atan2(x, z), модель лицом +Z): общая математика,
+    // общий рендер-путь draw_model_at.
+    if (glm::dot(aim_dir, aim_dir) >= 1e-8f) {
+        facing_yaw_ = std::atan2(aim_dir.x, aim_dir.z);
+    }
+    // Bob (план §6.1 «синусом»): фаза набирается ПРОЙДЕННЫМИ МЕТРАМИ —
+    // герой стоит, фаза стоит (качание не «от секунд»); амплитуда
+    // входит/уходит экспонентой по скорости — разгон честный, на покое
+    // покачивание уходит. Скорость — фактическая (после записи): упёрся
+    // в стену — скорость ~0 — не «идёт» и не качается.
+    const float speed_xz = std::sqrt(vel.x * vel.x + vel.z * vel.z);
+    const float bob_target =
+        glm::clamp(speed_xz / tune_.walk_speed, 0.0f, 1.0f);
+    bob_amount_ += (bob_target - bob_amount_) * (1.0f - std::exp(-dt / 0.18f));
+    bob_phase_ += speed_xz * dt * (6.2831853f / tune_.bob_stride);
 }
 
 float Player::current_height() const {
@@ -267,6 +292,12 @@ bool Player::rebuild_capsule(PhysicsWorld& world, bool crouch) {
     crouching_ = crouch;
     b3Body_SetAwake(body_, true);   // новая капсула — пересчитать контакты
     return true;
+}
+
+float Player::bob_offset() const {
+    // Этап 7.5: синус от фазы шагов × амплитуду тюнинга × «идём» (0..1);
+    // |результат| никогда не выше bob_amplitude (кап проверяет тест).
+    return std::sin(bob_phase_) * tune_.bob_amplitude * bob_amount_;
 }
 
 bool Player::can_stand(PhysicsWorld& world) const {

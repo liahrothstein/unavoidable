@@ -1,1 +1,1 @@
-5961860 stage 7.4
+stage 7.7: user hero model (computed normals), skeletons stand on floor, full-body hover+aim at hovered enemy

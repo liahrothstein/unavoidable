@@ -21,6 +21,8 @@
 // 8. Этап 7.2: спрайт-программа (текстура+альфа) — 2D-иконки предметов
 //    лута в оверлее инвентаря; ХП-полоска над скелетом — и при НАВЕДЕНИИ
 //    курсора (ранее — только у раненого).
+// 9. Этап 7.5: герой — GLB-модель hero_body (set_hero + draw_model_at,
+// scale vec3 для присед-сплющивания); нет ассета — бокс этапа 1.
 
 #include "scene_render.h"
 
@@ -354,6 +356,68 @@ int pick_hovered_skeleton(const glm::mat4& proj_view, float mouse_x,
         const float dx = sx - mouse_x;
         const float dy = sy - mouse_y;
         const float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
+    }
+    return best;
+}
+
+// ── Этап 7.7: ховер по ВСЕМУ ТЕЛУ скелета ──────────────────────────────
+
+int pick_hovered_skeleton_body(const glm::mat4& proj_view, float mouse_x,
+                               float mouse_y, int win_w, int win_h,
+                               const glm::vec3* feet, const float* heights,
+                               int count, float radius_px) {
+    if (win_w <= 0 || win_h <= 0 || count <= 0 || radius_px <= 0.0f ||
+        feet == nullptr) {
+        return -1;
+    }
+    int best = -1;
+    float best_d2 = radius_px * radius_px;
+    for (int i = 0; i < count; ++i) {
+        // Отрезок тела в мире: ноги → макушка (heights — рост модели;
+        // фолбэк при null — капсула 1.7).
+        const float h = heights != nullptr ? glm::max(heights[i], 0.05f) : 1.7f;
+        const glm::vec4 clip_a = proj_view * glm::vec4(
+            feet[i].x, feet[i].y, feet[i].z, 1.0f);
+        const glm::vec4 clip_b = proj_view * glm::vec4(
+            feet[i].x, feet[i].y + h, feet[i].z, 1.0f);
+        if (clip_a.w == 0.0f || clip_b.w == 0.0f) {
+            continue;
+        }
+        const glm::vec2 ndc_a(clip_a.x / clip_a.w, clip_a.y / clip_a.w);
+        const glm::vec2 ndc_b(clip_b.x / clip_b.w, clip_b.y / clip_b.w);
+        // Обе точки за ОДНИМ краем экрана — тела не видно; торс,
+        // выглядывающий из-за края, остаётся наводимым.
+        if ((ndc_a.x > 1.05f && ndc_b.x > 1.05f) ||
+            (ndc_a.x < -1.05f && ndc_b.x < -1.05f) ||
+            (ndc_a.y > 1.05f && ndc_b.y > 1.05f) ||
+            (ndc_a.y < -1.05f && ndc_b.y < -1.05f)) {
+            continue;
+        }
+        // NDC → пиксели окна: y переворачиваем (GL — снизу-вверх, окно —
+        // сверху-вниз), как в pick_hovered_skeleton.
+        const float ax = (ndc_a.x * 0.5f + 0.5f) * static_cast<float>(win_w);
+        const float ay = (0.5f - ndc_a.y * 0.5f) * static_cast<float>(win_h);
+        const float bx = (ndc_b.x * 0.5f + 0.5f) * static_cast<float>(win_w);
+        const float by = (0.5f - ndc_b.y * 0.5f) * static_cast<float>(win_h);
+        // Дистанция курсора до ОТРЕЗКА тела (px): проекция точки на
+        // отрезок, кламп на концы — курсор НАД головой/ПОД ногами всё
+        // ещё в радиусе, между ними — по ближайшей точке оси.
+        const glm::vec2 ab(bx - ax, by - ay);
+        const glm::vec2 am(mouse_x - ax, mouse_y - ay);
+        float d2 = 1e30f;
+        const float len2 = glm::dot(ab, ab);
+        if (len2 < 1e-6f) {
+            d2 = glm::dot(am, am);   // вырожденный рост — тело-точка
+        } else {
+            const float t = glm::clamp(glm::dot(am, ab) / len2, 0.0f, 1.0f);
+            const float dx = ax + ab.x * t - mouse_x;
+            const float dy = ay + ab.y * t - mouse_y;
+            d2 = dx * dx + dy * dy;
+        }
         if (d2 < best_d2) {
             best_d2 = d2;
             best = i;
@@ -1018,8 +1082,10 @@ void SceneRender::draw_props() {
         return;
     }
     for (const Prop& prop : props_) {
-        draw_model_at(prop.model, prop.position, prop.yaw,
-                      glm::vec3(0.8f, 0.75f, 0.7f), prop.scale);
+        // Этап 7.6: yaw пропа — ГРАДУСЫ из zone JSON: конвертация здесь,
+        // на границе данных (draw_model_at с 7.6 принимает радианы).
+        draw_model_at(prop.model, prop.position, glm::radians(prop.yaw),
+                      glm::vec3(0.8f, 0.75f, 0.7f), glm::vec3(prop.scale));
     }
     gl::Uniform3f(u_tint_, 1.0f, 1.0f, 1.0f);
 }
@@ -1043,6 +1109,12 @@ void SceneRender::set_skeletons(const Skeleton* skeletons, const float* hp01,
     }
 }
 
+void SceneRender::set_hero(const HeroVisual& hero) {
+    // Этап 7.5: App пушит состояние героя на кадр (как set_skeletons —
+    // рендер без своего состояния, только читает).
+    hero_ = hero;
+}
+
 void SceneRender::set_drops(const glm::vec3* positions, int count) {
     drops_.assign(positions, positions + count);
 }
@@ -1056,7 +1128,8 @@ void SceneRender::set_loot_hint(const glm::vec3* pos) {
 
 void SceneRender::draw_model_at(const GlbModel* model, const glm::vec3& pos,
                                 float yaw, const glm::vec3& fallback_tint,
-                                float scale, const glm::vec3& texture_tint) {
+                                const glm::vec3& scale,
+                                const glm::vec3& texture_tint) {
     // Ассета нет — бокс-заглушка (силуэт капсулы): сцена читается и без
     // GLB, враг «на месте» хотя бы тенью/полоской.
     if (model == nullptr || model->parts.empty()) {
@@ -1066,9 +1139,16 @@ void SceneRender::draw_model_at(const GlbModel* model, const glm::vec3& pos,
         return;
     }
     glm::mat4 mat = glm::translate(glm::mat4(1.0f), pos);
-    mat = glm::rotate(mat, glm::radians(yaw), glm::vec3(0, 1, 0));
-    if (scale != 1.0f) {
-        mat = glm::scale(mat, glm::vec3(scale));   // gdd2 §2.4: per-instance
+    // Этап 7.6: yaw — РАДИАНЫ (atan2-математика вызывающих: facing игрока,
+    // врагов к цели/движению). Прежний glm::radians(yaw) превращал радианы
+    // ВТОРОЙ раз (поворот ~1° вместо ~90°): модель почти не вращалась
+    // («перс не смотрит на курсор»). Пропы зоны приходят в ГРАДУСАХ (JSON) —
+    // конвертация у их вызова ниже, контракт один для всех живых сущностей.
+    mat = glm::rotate(mat, yaw, glm::vec3(0, 1, 0));
+    if (scale.x != 1.0f || scale.y != 1.0f || scale.z != 1.0f) {
+        // Этап 7.5: scale — vec3 (герой: присед-сплющивание по Y;
+        // пропы/дропы/скелеты — uniform, поведение прежнее).
+        mat = glm::scale(mat, scale);   // gdd2 §2.4: per-instance
     }
     // y_offset ставит origin-центрированную модель на пол: translate по Y
     // ПОСЛЕ rotate/scale — поворот вокруг центра пол не поднимает.
@@ -1444,7 +1524,7 @@ void SceneRender::draw(const glm::mat4& hero_matrix, const Zone* zone) {
     gl::Disable(GL_DEPTH_TEST);
     for (const glm::vec3& p : drops_) {
         draw_model_at(drop_model_, glm::vec3(p.x, 0.0f, p.z), 0.0f,
-                      glm::vec3(1.45f, 1.40f, 1.20f), kDropScale,
+                      glm::vec3(1.45f, 1.40f, 1.20f), glm::vec3(kDropScale),
                       glm::vec3(1.45f, 1.40f, 1.20f));
     }
     gl::Enable(GL_DEPTH_TEST);
@@ -1470,8 +1550,17 @@ void SceneRender::draw(const glm::mat4& hero_matrix, const Zone* zone) {
         draw_model_at(s.model, s.position, s.yaw, glm::vec3(0.8f, 0.75f, 0.7f));
     }
 
-    // Герой: ржаво-каменный тинт (наследие куба этапа 1).
-    draw_box_tinted(hero_matrix, glm::vec3(1.6f, 0.9f, 0.6f));
+    // Герой (этап 7.5): модель hero_body — поворот к прицелу, bob, присед.
+    // Нет ассета — прежний бокс-силуэт капсулы с ржаво-каменным тинтом
+    // (наследие куба этапа 1); фолбэк и модель — один путь в draw_model_at.
+    // Этап 7.6: scale — vec3 из HeroVisual (подгон ЛЮБОЙ модели героя под
+    // капсулу: fit по росту + присед-сплющивание), yaw — радианы.
+    if (hero_.model != nullptr && !hero_.model->parts.empty()) {
+        draw_model_at(hero_.model, hero_.position, hero_.yaw,
+                      glm::vec3(1.6f, 0.9f, 0.6f), hero_.scale);
+    } else {
+        draw_box_tinted(hero_matrix, glm::vec3(1.6f, 0.9f, 0.6f));
+    }
 
     gl::BindTexture(GL_TEXTURE_2D, 0);
     gl::UseProgram(0);

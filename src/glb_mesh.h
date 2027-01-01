@@ -13,7 +13,9 @@
 // 1 меш, 1 primitive, POSITION+NORMAL+TEXCOORD_0, embedded PNG,
 // baseColorFactor = 1. parse_glb применяет трансформ ноды: на выходе
 // всегда Y-up world-space вершины и габариты. Не падает, если чего-то
-// нет: недостающие нормали/UV генерируются заглушками с предупреждением.
+// нет: недостающие нормали СЧИТАЮТСЯ (сглаженные по треугольникам —
+// этап 7.7, модель юзера hero_body приходит без NORMAL), UV —
+// planar-заглушка по XZ.
 
 #include <cstddef>
 #include <cstdint>

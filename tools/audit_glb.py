@@ -175,7 +175,10 @@ def audit_glb(path: Path) -> tuple[bool, list[str], dict]:
             if "NORMAL" in attrs:
                 has_normal = True
             else:
-                msgs.append(f"mesh{mi}.prim{pi}: нет NORMAL — этапу света (этап 3) понадобится пересчёт")
+                # Этап 7.7: лоадер сам считает сглаженные нормали (hero_body.glb
+                # юзера от trimesh БЕЗ NORMAL) — провалом больше не считается,
+                # но остаётся в отчёте: ассет идёт путём досчёта.
+                msgs.append(f"NOTE mesh{mi}.prim{pi}: нет NORMAL — лоадер посчитает сглаженные (этап 7.7)")
             if "TEXCOORD_0" in attrs:
                 has_uv = True
             if "indices" in prim:

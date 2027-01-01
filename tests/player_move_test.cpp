@@ -14,7 +14,10 @@
 //      overlap); без потолка — встаёт сразу;
 //   4) невидимая стена: разгон в край пола — XZ-позиция не покидает
 //      пределы пола (Diablo-правило: упасть с обрыва нельзя);
-//   5) без ввода игрок стоит на месте (скорость XZ < 0.05 м/с).
+//   5) без ввода игрок стоит на месте (скорость XZ < 0.05 м/с);
+//   6) этап 7.5 — модель героя: facing_yaw к ПРИЦЕЛУ (+X → π/2, −Z → π;
+//      вырожденный aim держит прошлый yaw, не NaN), bob походки
+//      осциллирует и НЕ выше амплитуды тюнинга, на покое затухает в ~0.
 //
 // Ввод синтетический: InputState заполняем руками, SDL-событий нет —
 // Player::fixed_update читает только held/pressed и базис камеры, этого
@@ -22,6 +25,8 @@
 // 45°: fwd = (−√2/2, 0, −√2/2), right = (√2/2, 0, −√2/2)) — Player
 // принимает его параметром и не знает про класс Camera.
 
+#include <algorithm>   // std::min/std::max: MSVC не тянет их из <cmath>
+                     // (C2039 — как в player.cpp winfix); gcc/clang безразличен
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -485,6 +490,106 @@ int main() {
             std::fprintf(stderr,
                          "player_move_test: FAIL (fell below floor: y=%.3f)\n",
                          after_wall.y);
+            return 1;
+        }
+    }
+
+    // 6) Этап 7.5: «куда смотрит» + bob — рендер-состояние героя.
+    // Телепорт в центр (пробег тестов 4–5 увёл к северной стене — там
+    // скорость упирается в периметр и bob-фаза не набирается).
+    {
+        b3Body_SetTransform(player.body(),
+                            b3Pos{0.0f, player.render_position().y, 0.0f},
+                            b3Quat_identity);
+        InputState idle_aim{};
+
+        // 6a) прицел +X: yaw = atan2(1,0) = π/2 (модель лицом +Z).
+        player.fixed_update(idle_aim, world, kCamFwd, kCamRight,
+                             glm::vec3(1.0f, 0.0f, 0.0f), kDt);
+        world.step(kDt, kSubSteps);
+        const float yaw_px = player.facing_yaw();
+        std::printf("facing +X: yaw=%.4f (expect %.4f)\n",
+                    yaw_px, 3.14159265f / 2.0f);
+        if (std::fabs(yaw_px - 3.14159265f / 2.0f) > 1e-3f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (facing +X: %.4f != pi/2)\n",
+                         yaw_px);
+            return 1;
+        }
+
+        // 6b) прицел −Z («север» экрана): yaw = atan2(0,−1) = π.
+        player.fixed_update(idle_aim, world, kCamFwd, kCamRight,
+                             glm::vec3(0.0f, 0.0f, -1.0f), kDt);
+        world.step(kDt, kSubSteps);
+        const float yaw_north = player.facing_yaw();
+        std::printf("facing -Z: yaw=%.4f (expect %.4f)\n",
+                    yaw_north, 3.14159265f);
+        if (std::fabs(yaw_north - 3.14159265f) > 1e-3f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (facing -Z: %.4f != pi)\n",
+                         yaw_north);
+            return 1;
+        }
+
+        // 6c) вырожденный прицел (0,0,0): держит прошлый yaw, не NaN.
+        const float yaw_kept_before = player.facing_yaw();
+        player.fixed_update(idle_aim, world, kCamFwd, kCamRight,
+                             glm::vec3(0.0f), kDt);
+        world.step(kDt, kSubSteps);
+        const float yaw_kept = player.facing_yaw();
+        std::printf("facing degenerate: %.4f -> %.4f (kept, no NaN)\n",
+                    yaw_kept_before, yaw_kept);
+        if (std::isnan(yaw_kept) || std::fabs(yaw_kept - yaw_kept_before) > 1e-6f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (degenerate aim: %.4f -> %.4f)\n",
+                         yaw_kept_before, yaw_kept);
+            return 1;
+        }
+
+        // 6d) ходьба 1 с (aim вперёд): bob осциллирует (разбег ≥ половины
+        // амплитуды) и никогда не выходит за амплитуду тюнинга (кап).
+        InputState walk_aim{};
+        walk_aim.held[act(unav::Action::MoveForward)] = true;
+        float bob_min = 0.0f, bob_max = 0.0f;
+        for (int step = 0; step < 60; ++step) {
+            player.fixed_update(walk_aim, world, kCamFwd, kCamRight,
+                                kCamFwd, kDt);
+            world.step(kDt, kSubSteps);
+            const float bob = player.bob_offset();
+            bob_min = std::min(bob_min, bob);
+            bob_max = std::max(bob_max, bob);
+        }
+        const float amp = player.tuning().bob_amplitude;
+        std::printf("bob walk: [%.4f, %.4f] (amp %.4f)\n",
+                    bob_min, bob_max, amp);
+        if (bob_max - bob_min < amp * 0.5f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (bob does not oscillate: "
+                         "spread %.4f < %.4f)\n",
+                         bob_max - bob_min, amp * 0.5f);
+            return 1;
+        }
+        if (bob_min < -amp - 1e-4f || bob_max > amp + 1e-4f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (bob exceeds amplitude: "
+                         "[%.4f, %.4f] vs %.4f)\n",
+                         bob_min, bob_max, amp);
+            return 1;
+        }
+
+        // 6e) покой 1.5 с: амплитуда ушла — bob ≈ 0 (качание не «от секунд»,
+        // фаза стоит вместе с героем).
+        for (int step = 0; step < 90; ++step) {
+            player.fixed_update(idle_aim, world, kCamFwd, kCamRight,
+                                kCamFwd, kDt);
+            world.step(kDt, kSubSteps);
+        }
+        const float bob_rest = player.bob_offset();
+        std::printf("bob rest: %.5f (expect ~0)\n", bob_rest);
+        if (std::fabs(bob_rest) > 0.001f) {
+            std::fprintf(stderr,
+                         "player_move_test: FAIL (bob does not settle: %.5f)\n",
+                         bob_rest);
             return 1;
         }
     }

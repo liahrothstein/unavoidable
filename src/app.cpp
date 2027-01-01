@@ -7,6 +7,7 @@
 //   apply_strike (урон/отброс манекенам и врагам) → враги fixed_update →
 //   PhysicsWorld::step → камера/скрытие.
 // Этап 7 поверх: E — обыск/подбор, I — инвентарь (ЛКМ/ПКМ по ячейкам).
+// Этап 7.5: модель героя (hero_body) — сет на кадр в рендер до draw().
 // Специфика среды: песочница без дисплея, прогон под Xvfb; если окно не
 // создаётся, печатаем понятную ошибку.
 
@@ -31,6 +32,22 @@ namespace {
 // Фолбэк спавна: зона не далась или точки «player» нет — центр поляны,
 // y=4: падение «оживляет» физику и не пересекается с домами.
 constexpr glm::vec3 kDefaultSpawn{0.0f, 4.0f, 0.0f};
+
+// Этап 7.5: рост модели героя (tools/make_hero_glb.py) — совпадает с
+// капсулой стоя (2*(0.50+0.35)); присед-сплющивание = рост/рост-модели.
+constexpr float kHeroBodyHeight = 1.70f;
+
+// Этап 7.7: рост СТОЙКИ скелета для ховера по телу: по фактическим
+// bounds модели (модели врагов ~1.98 м), нет ассета — капсула 1.7.
+float model_height(const GlbModel* model) {
+    if (model != nullptr && !model->parts.empty()) {
+        const float h = model->bounds_max.y - model->bounds_min.y;
+        if (h > 1e-4f) {
+            return h;
+        }
+    }
+    return 1.70f;
+}
 
 // Индекс действия в массивах InputState (короче, чем каст в каждом месте).
 constexpr std::size_t act(Action a) {
@@ -156,6 +173,19 @@ bool App::init() {
         return false;
     }
 
+    // Этап 7.5→7.7: модель героя (hero_body). С этапа 7.7 в проекте лежит
+    // РЕАЛЬНАЯ модель юзера (assets/models/hero_body.glb: 45k вершин,
+    // текстура embedded PNG, БЕЗ NORMAL — лоадер посчитал сглаженные;
+    // origin в центре, рост ~1.98 м, лицом +Z — подгон под капсулу 7.6).
+    // Нет файла — бокс-силуэт этапов 1–7.4 (не ошибка: сборка без
+    // ассетов обязана работать, как у врагов/манекенов).
+    hero_model_ = scene_.mesh_pool().load_prefab(assets_root_, "hero_body");
+    if (hero_model_ == nullptr) {
+        std::fprintf(stderr,
+                     "unavoidable: warning: hero_body.glb missing — hero "
+                     "renders as box\n");
+    }
+
     // Манекены (этап 5): скелеты-тренировки по бокам от спавна; R — хилка.
     {
         const glm::vec3 right = scene_.camera().right_xz();
@@ -256,9 +286,41 @@ void App::poll_events() {
             continue;
         }
         if (ev.type == SDL_EVENT_WINDOW_RESIZED) {
-            scene_.resize(static_cast<std::size_t>(ev.window.data1),
-                          static_cast<std::size_t>(ev.window.data2));
+            // Этап 7.6: резайз — в ПИКСЕЛЯХ (data1/2 — логические точки):
+            // glViewport/аспект должны описывать бэкбуфер, иначе на Windows
+            // с масштабом 125-150% сцена рисовалась бы меньшим прямоугольником.
+            int pw = 0, ph = 0;
+            SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+            if (pw > 0 && ph > 0) {
+                scene_.resize(static_cast<std::size_t>(pw),
+                              static_cast<std::size_t>(ph));
+            }
             continue;
+        }
+        // Этап 7.6: координаты мыши SDL — ЛОГИЧЕСКИЕ точки, а весь рендер
+        // (прицел mouse_world_point, ховер, оверлей инвентаря) считает их
+        // против ПИКСЕЛЬНЫХ размеров окна. На HiDPI-масштабе Windows
+        // (125-150%) это разворачивало прицел мимо курсора. Переводим в
+        // копии события ДО карты ввода — все потребители дальше видят одни
+        // и те же пиксели; при scale 1.0 (CI/Xvfb, обычный десктоп) — идентично.
+        if (ev.type == SDL_EVENT_MOUSE_MOTION ||
+            ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+            ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+            int pw = 0, ph = 0, lw = 0, lh = 0;
+            SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+            SDL_GetWindowSize(window_, &lw, &lh);
+            if (pw > 0 && ph > 0 && lw > 0 && lh > 0 &&
+                (pw != lw || ph != lh)) {
+                const float sx = static_cast<float>(pw) / static_cast<float>(lw);
+                const float sy = static_cast<float>(ph) / static_cast<float>(lh);
+                if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                    ev.motion.x *= sx;
+                    ev.motion.y *= sy;
+                } else {
+                    ev.button.x *= sx;
+                    ev.button.y *= sy;
+                }
+            }
         }
         // Esc — действие приложения (выход), не игры; обрабатываем до карты.
         if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_ESCAPE) {
@@ -272,13 +334,19 @@ void App::poll_events() {
 bool App::mouse_world_point(const InputState& in, glm::vec3* out) {
     // Ортокамера: пиксель мыши → NDC → (proj*view)⁻¹ → точка на луче
     // взгляда; пересечение с плоскостью пола y=0 даёт мировую точку.
+    // Этап 7.5: CI-режим (--mouse-x/y) действует и на прицел — раньше
+    // форсированный курсор читали только ховер/оверлей, а прицел в Xvfb
+    // всегда стоял в (0,0) — героя на CI-кадрах было не повернуть
+    // (живая игра не затронута: forced_mouse_ там false).
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window_, &w, &h);
     if (w <= 0 || h <= 0) {
         return false;
     }
-    const glm::vec4 ndc(2.0f * in.mouse_x / static_cast<float>(w) - 1.0f,
-                        1.0f - 2.0f * in.mouse_y / static_cast<float>(h),
+    const float mx = forced_mouse_ ? forced_mouse_x_ : in.mouse_x;
+    const float my = forced_mouse_ ? forced_mouse_y_ : in.mouse_y;
+    const glm::vec4 ndc(2.0f * mx / static_cast<float>(w) - 1.0f,
+                        1.0f - 2.0f * my / static_cast<float>(h),
                         -1.0f, 1.0f);   // z: ближняя плоскость NDC
     const glm::mat4 inv_pv = glm::inverse(scene_.camera().projection()
                                           * scene_.camera().view());
@@ -294,6 +362,79 @@ bool App::mouse_world_point(const InputState& in, glm::vec3* out) {
     }
     *out = pworld + dir * t;
     return true;
+}
+
+int App::hover_body_pick(const InputState& in, glm::vec3* out_feet) {
+    // Стойки видимых скелетов: ноги НА ПОЛУ (y=0 — как дропы 7.3 и герой;
+    // до 7.7 модели вставали в ЦЕНТР КАПСУЛЫ и висели ~0.85 м — отсюда
+    // «наведение выше ног не ловилось»). Рост — по модели (модели ~2 м).
+    // Порядок общий с сетом скелетов рендера: враги, потом манекены.
+    glm::vec3 feet[kEnemyCount + kDummyCount];
+    float heights[kEnemyCount + kDummyCount];
+    float capsule_y[kEnemyCount + kDummyCount];   // CI-дамп: центр капсулы
+    int visible = 0;
+    for (int i = 0; i < kEnemyCount; ++i) {
+        const Enemy& e = enemies_[i];
+        if (!e.alive() || !e.has_body()) {
+            continue;   // мёртв — тела нет (деспаун), не наводим
+        }
+        const glm::vec3 now = e.render_position();
+        feet[visible] = glm::vec3(now.x, 0.0f, now.z);
+        heights[visible] = model_height(enemy_models_[i]);
+        capsule_y[visible] = now.y;
+        ++visible;
+    }
+    for (int i = 0; i < kDummyCount; ++i) {
+        if (!dummies_[i].has_body()) {
+            continue;   // умер — исчез
+        }
+        const glm::vec3 now = dummies_[i].render_position();
+        feet[visible] = glm::vec3(now.x, 0.0f, now.z);
+        heights[visible] = model_height(dummy_model_);
+        capsule_y[visible] = now.y;
+        ++visible;
+    }
+    if (visible <= 0) {
+        return -1;
+    }
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window_, &w, &h);
+    if (w <= 0 || h <= 0) {
+        return -1;
+    }
+    const glm::mat4 pv = scene_.camera().projection() * scene_.camera().view();
+    // Радиус ~0.85 м в пикселях (зажат 20..80: зум 0.4..2.5) — тот же,
+    // что в 7.2: теперь он ГОРИЗОНТАЛЬНЫЙ запас вокруг всего тела.
+    const float ppm = static_cast<float>(w) /
+        (2.0f * Camera::kBaseHalfWidth * scene_.camera().zoom_level());
+    const float radius = glm::clamp(0.85f * ppm, 20.0f, 80.0f);
+    const float mx = forced_mouse_ ? forced_mouse_x_ : in.mouse_x;
+    const float my = forced_mouse_ ? forced_mouse_y_ : in.mouse_y;
+    const int hovered = pick_hovered_skeleton_body(pv, mx, my, w, h, feet,
+                                                    heights, visible, radius);
+    // CI-верификация ховера (двухпрогонная схема 7.2): финальный кадр
+    // печатает экраные СТОЙКИ (середина тела) — куда навести --mouse-x/y
+    // следующим прогоном, и попал ли ховер.
+    if (dump_skeleton_screen_) {
+        dump_skeleton_screen_ = false;
+        std::printf("unavoidable: skeleton screen positions "
+                    "(%d visible, cursor %.0fx%.0fy):\n", visible, mx, my);
+        for (int i = 0; i < visible; ++i) {
+            const glm::vec4 clip = pv * glm::vec4(
+                feet[i].x, feet[i].y + heights[i] * 0.5f, feet[i].z, 1.0f);
+            const float sx = (clip.x / clip.w * 0.5f + 0.5f) * w;
+            const float sy = (0.5f - clip.y / clip.w * 0.5f) * h;
+            std::printf("unavoidable: skeleton %d: %.0f %.0f "
+                        "(world %.1f,%.1f h%.1f; капсула y=%.2f)%s\n",
+                        i, sx, sy, feet[i].x, feet[i].z, heights[i],
+                        capsule_y[i],
+                        i == hovered ? "  <- hover" : "");
+        }
+    }
+    if (hovered >= 0 && out_feet != nullptr) {
+        *out_feet = feet[hovered];
+    }
+    return hovered;
 }
 
 void App::apply_strike(const StrikeEvent& strike) {
@@ -576,17 +717,28 @@ void App::update(const InputState& in, float dt) {
     }
 
     // Этап 5: прицел — курсор в мировую точку на полу.
+    // Этап 7.7: сперва ХОВЕР ПО ТЕЛУ: курсор на враге (ЛЮБАЯ часть —
+    // ноги/торс/голова) → прицел В НЕГО, а не в пол ЗА ним. Изо-камера
+    // смотрит сверху (~30°): точка пола под «верхом» скелета лежит ЗА
+    // телом — герой смотрел «сквозь» врага, а сфера удара шла мимо
+    // капсулы (фидбек юзера: «навожусь выше ног — гг смотрит не на него
+    // и попасть не могу»). НЕТ врага под курсором — прежний путь 5.
     glm::vec3 aim(0.0f, 0.0f, -1.0f);
     {
-        glm::vec3 world;
-        if (mouse_world_point(in, &world)) {
-            aim = world - player_.render_position();
-            aim.y = 0.0f;   // бьём в плоскости пола, не «в копку»
-            if (glm::dot(aim, aim) < 1e-8f) {
-                aim = scene_.camera().forward_xz();   // курсор на игроке
-            } else {
-                aim = glm::normalize(aim);
+        glm::vec3 hover_feet(0.0f);
+        if (hover_body_pick(in, &hover_feet) >= 0) {
+            aim = hover_feet - player_.render_position();
+        } else {
+            glm::vec3 world;
+            if (mouse_world_point(in, &world)) {
+                aim = world - player_.render_position();
             }
+        }
+        aim.y = 0.0f;   // бьём в плоскости пола, не «в копку»
+        if (glm::dot(aim, aim) < 1e-8f) {
+            aim = scene_.camera().forward_xz();   // курсор на игроке
+        } else {
+            aim = glm::normalize(aim);
         }
     }
 
@@ -639,9 +791,10 @@ void App::render() {
     // Сет врагов/манекенов/дропов для SceneRender — ДО draw() (рисуются
     // внутри кадра). Yaw: в атаке — лицом к игроку; в остальном — по
     // фактическому движению (враг сам повороты не хранит, ревью 6).
+    // Этап 7.7: ПОЗИЦИИ — ТОЧКИ НОГ (y=0): модель стоит на полу, как
+    // герой и дропы (до 7.7 вставали в центр капсулы и ВИСЕЛИ ~0.85 м).
     {
         SceneRender::Skeleton skels[kEnemyCount + kDummyCount];
-        glm::vec3 positions[kEnemyCount + kDummyCount];   // этап 7.2: ховер
         float hp01[kEnemyCount + kDummyCount];
         bool alive[kEnemyCount + kDummyCount];
         int visible = 0;
@@ -664,9 +817,8 @@ void App::render() {
             }
             enemy_prev_[i] = now;
             skels[visible].model = enemy_models_[i];
-            skels[visible].position = now;
+            skels[visible].position = glm::vec3(now.x, 0.0f, now.z);
             skels[visible].yaw = yaw;
-            positions[visible] = now;
             hp01[visible] = e.hp() / e.profile().max_hp;
             alive[visible] = e.alive();
             ++visible;
@@ -675,57 +827,21 @@ void App::render() {
             if (!dummies_[i].has_body()) {
                 continue;   // умер — исчез
             }
+            const glm::vec3 now = dummies_[i].render_position();
             skels[visible].model = dummy_model_;
-            skels[visible].position = dummies_[i].render_position();
+            skels[visible].position = glm::vec3(now.x, 0.0f, now.z);
             const glm::vec3 to_player = pos - skels[visible].position;
             skels[visible].yaw = std::atan2(to_player.x, to_player.z);
-            positions[visible] = skels[visible].position;
             hp01[visible] = dummies_[i].hp() / CombatDummy::kMaxHp;
             alive[visible] = dummies_[i].alive();
             ++visible;
         }
 
-        // Этап 7.2: скелет под курсором — ХП виден над ним (даже у здорового,
-        // «раньше было — вернули»). Радиус ~0.85 м в пикселях (зажат 20..80:
-        // зум 0.4..2.5), курсор — реальный либо заданный --mouse-x/y (CI).
-        int hovered = -1;
-        {
-            int w = 0, h = 0;
-            SDL_GetWindowSizeInPixels(window_, &w, &h);
-            if (w > 0 && h > 0 && visible > 0) {
-                const glm::mat4 pv = scene_.camera().projection() *
-                                     scene_.camera().view();
-                const float ppm = static_cast<float>(w) /
-                    (2.0f * Camera::kBaseHalfWidth * scene_.camera().zoom_level());
-                const float radius = glm::clamp(0.85f * ppm, 20.0f, 80.0f);
-                const float mx = forced_mouse_ ? forced_mouse_x_
-                                               : input_.state().mouse_x;
-                const float my = forced_mouse_ ? forced_mouse_y_
-                                               : input_.state().mouse_y;
-                hovered = pick_hovered_skeleton(pv, mx, my, w, h, positions,
-                                                visible, radius);
-                // CI-верификация ховера (однократно, флаг ставится перед
-                // финальным кадром в screenshot-режиме): печатаем экранные
-                // позиции скелетов — куда навести --mouse-x/y следующим
-                // прогоном, и попал ли ховер.
-                if (dump_skeleton_screen_) {
-                    dump_skeleton_screen_ = false;
-                    std::printf("unavoidable: skeleton screen positions "
-                                "(%d visible, cursor %.0fx%.0fy):\n", visible,
-                                mx, my);
-                    for (int i = 0; i < visible; ++i) {
-                        const glm::vec4 clip = pv * glm::vec4(
-                            positions[i].x, positions[i].y + 0.9f,
-                            positions[i].z, 1.0f);
-                        const float sx = (clip.x / clip.w * 0.5f + 0.5f) * w;
-                        const float sy = (0.5f - clip.y / clip.w * 0.5f) * h;
-                        std::printf("unavoidable: skeleton %d: %.0f %.0f"
-                                    "%s\n", i, sx, sy,
-                                    i == hovered ? "  <- hover" : "");
-                    }
-                }
-            }
-        }
+        // Этап 7.2→7.7: скелет под курсором — ХП виден над ним (даже у
+        // здорового, «раньше было — вернули»). Пик — по ВСЕМУ ТЕЛУ
+        // (ноги→голова) и тем же путём, что прицел удара (hover_body_pick):
+        // курсор на торсе/голове тоже наводит — как просил юзер.
+        const int hovered = hover_body_pick(input_.state(), nullptr);
         scene_.set_skeletons(skels, hp01, alive, visible, hovered);
 
         // Кости-дроп (этап 6): черепа на местах смертей, не подобранные.
@@ -750,6 +866,34 @@ void App::render() {
         } else {
             scene_.set_loot_hint(nullptr);
         }
+    }
+
+    // Этап 7.5: сет героя — модель hero_body. Facing — к прицелу (Player
+    // ведёт yaw по aim: туда же идёт удар этапа 5 — видно, куда смотрит,
+    // И СТОЯ), bob — синус походки (ноги на полу + смещение по Y), присед —
+    // сплющивание модели по Y (рост капсулы / рост модели). Нет ассета —
+    // set_hero с model == nullptr, draw() рисует прежний бокс-силуэт.
+    //
+    // Этап 7.6: scale — vec3 (замена squash): модель ЛЮБОГО роста подгоняется
+    // под капсулу — fit = рост_стоя / рост_модели (по фактическим bounds
+    // лоадера, origin где угодно): своя модель юзера в метрах/дециметрах/
+    // сантиметрах встанет в 1.7 м честно; присед = fit * (рост/1.7).
+    {
+        SceneRender::HeroVisual hero;
+        hero.model = hero_model_;
+        hero.position = glm::vec3(pos.x, player_.bob_offset(), pos.z);
+        hero.yaw = player_.facing_yaw();
+        float model_h = kHeroBodyHeight;   // фолбэк: рост капсулы стоя
+        if (hero_model_ != nullptr && !hero_model_->parts.empty()) {
+            const float h = hero_model_->bounds_max.y - hero_model_->bounds_min.y;
+            if (h > 1e-4f) {
+                model_h = h;
+            }
+        }
+        const float fit = kHeroBodyHeight / model_h;
+        const float crouch = player_.current_height() / kHeroBodyHeight;
+        hero.scale = glm::vec3(fit, fit * crouch, fit);
+        scene_.set_hero(hero);
     }
 
     scene_.draw(model, zone_.get());

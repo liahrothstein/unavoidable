@@ -269,6 +269,21 @@ if(MSVC)
 endif()
 add_test(NAME toast_test COMMAND toast_test)
 
+# ── Stage-7.7 aim-pick test: full-body hover + computed normals (headless) ──
+# Covers the user's feedback: "aim at the part of the skeleton ABOVE the
+# legs — the character doesn't look at it and can't hit it": body pick
+# (head/torso/legs — one segment feet→top), nearest of two, off-screen,
+# y-flip, degenerate inputs. Plus parse_glb on the fixture WITHOUT
+# NORMAL (as the user's hero_body.glb): the loader computed smooth
+# normals — matches the reference fixture WITH NORMAL.
+add_executable(aim_pick_test tests/aim_pick_test.cpp)
+target_link_libraries(aim_pick_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(aim_pick_test PRIVATE /utf-8)
+endif()
+add_test(NAME aim_pick_test COMMAND aim_pick_test
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
 # ПРИМЕЧАНИЕ о tests/inventory_test.cpp: файл приехал из потерянной сессии
 # этапа 7 и зовёт API, которого нет в текущем inventory.h (add_at/move/
 # equip/…): в сборку НЕ включён — обновить или удалить при следующем
@@ -291,7 +306,7 @@ if(MSVC)
     foreach(_unav_target
             unavoidable_core unavoidable physics_smoke player_move_test
             glb_audit_test glb_loader_test zone_test loot_test
-            combat_test enemy_test hover_test toast_test)
+            combat_test enemy_test hover_test toast_test aim_pick_test)
         target_compile_definitions(${_unav_target} PRIVATE
             _CRT_SECURE_NO_WARNINGS
             NOMINMAX

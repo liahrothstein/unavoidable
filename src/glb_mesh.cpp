@@ -19,15 +19,17 @@
 // 3. Вершины собираем interleaved через cgltf_accessor_read_float /
 //    read_index — универсально (любой componentType), медленнее прямого
 //    каста, но счёт копий по 45k вершин на модель — не наш узкий путь
-//    (загрузка разовая). Заглушки: нет NORMAL → (0,1,0), нет TEXCOORD →
-//    planar-проекция по XZ (наши модели проходят аудит всегда, ветка —
-//    страховка против чужих GLB).
+//    (загрузка разовая). Этап 7.7: нет NORMAL (модель юзера hero_body —
+//    trimesh-экспорт POSITION+TEXCOORD) — СЧИТАЕМ сглаженные нормали по
+//    треугольникам (площадь-взвешенно), свет честный; нет TEXCOORD —
+//    planar-проекция по XZ (страховка против чужих GLB).
 // 4. Текстура: embedded PNG из bufferView (image->buffer_view) декодируем
 //    stbi_load из памяти. Внешние URI-изображения не поддерживаем —
 //    конвейер встраивает PNG в GLB (аудит этапа 0.5: 75/75 embedded).
 
 #include "glb_mesh.h"
 
+#include <cmath>     // std::sqrt — нормализация посчитанных нормалей (7.7)
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -250,11 +252,21 @@ std::unique_ptr<GlbDocument> parse_glb(const std::filesystem::path& path) {
             const cgltf_size vcount = pos->count;
             sub.vertices.reserve(static_cast<std::size_t>(vcount) * 8);
 
-            // Interleaved-вершины; нормали/UV — заглушки при отсутствии
-            // (наши модели всегда с ними, ветка — страховка). Позиции и
-            // нормали — в world-пространстве ноды (габариты считаем по
-            // фактическим вершинам ПОСЛЕ трансформа: min/max аксессора
-            // лежат в локальных Z-up координатах и неприменимы).
+            // Этап 7.7: позиции/нормали/UV читаем В МАССИВЫ, interleaved
+            // собираем ПОСЛЕ — при отсутствии NORMAL нормали считаются по
+            // треугольникам, а для этого нужны и вершины, и индексы (читаются
+            // ниже). Модели с нормалями идут тем же путём — буфер на выходе
+            // байт-в-байт прежний. Позиции и нормали — в world-пространстве
+            // ноды (габариты считаем по фактическим вершинам ПОСЛЕ
+            // трансформа: min/max аксессора лежат в локальных координатах
+            // и неприменимы).
+            std::vector<glm::vec3> positions(static_cast<std::size_t>(vcount));
+            std::vector<glm::vec2> uvs(static_cast<std::size_t>(vcount));
+            std::vector<glm::vec3> normals;
+            if (nrm != nullptr) {
+                normals.resize(static_cast<std::size_t>(vcount));
+            }
+
             glm::vec3 vmin(0.0f), vmax(0.0f);
             bool verts_bounds = false;
             for (cgltf_size v = 0; v < vcount; ++v) {
@@ -270,14 +282,11 @@ std::unique_ptr<GlbDocument> parse_glb(const std::filesystem::path& path) {
                     position = glm::vec3(node_matrix * glm::vec4(position, 1.0f));
                     normal = normal_matrix * normal;
                 }
-                sub.vertices.push_back(position.x);
-                sub.vertices.push_back(position.y);
-                sub.vertices.push_back(position.z);
-                sub.vertices.push_back(normal.x);
-                sub.vertices.push_back(normal.y);
-                sub.vertices.push_back(normal.z);
-                sub.vertices.push_back(uf[0]);
-                sub.vertices.push_back(uf[1]);
+                positions[static_cast<std::size_t>(v)] = position;
+                if (nrm != nullptr) {
+                    normals[static_cast<std::size_t>(v)] = normal;
+                }
+                uvs[static_cast<std::size_t>(v)] = glm::vec2(uf[0], uf[1]);
                 if (!verts_bounds) {
                     vmin = position;
                     vmax = position;
@@ -323,6 +332,58 @@ std::unique_ptr<GlbDocument> parse_glb(const std::filesystem::path& path) {
                     sub.indices[static_cast<std::size_t>(i)] =
                         static_cast<std::uint32_t>(i);
                 }
+            }
+
+            // Этап 7.7: NORMAL в файле нет — считаем СГЛАЖЕННЫЕ нормали
+            // по треугольникам: площадь-взвешенное накопление
+            // кросс-произведений рёбер (вес трина = удвоенная площадь,
+            // «сглаженность» честная) → нормализация. Вершины без
+            // треугольников (вырожденный мусор) — фолбэк (0,1,0).
+            // Нормали считаются по уже ТРАНСФОРМИРОВАННЫМ позициям —
+            // они сразу в world-пространстве, никакой повторной
+            // трансформации не нужно.
+            if (nrm == nullptr) {
+                normals.assign(static_cast<std::size_t>(vcount),
+                               glm::vec3(0.0f, 1.0f, 0.0f));
+                std::vector<glm::vec3> acc(static_cast<std::size_t>(vcount),
+                                           glm::vec3(0.0f));
+                const std::size_t ntri = sub.indices.size() / 3;
+                for (std::size_t t = 0; t < ntri; ++t) {
+                    const std::uint32_t i0 = sub.indices[t * 3 + 0];
+                    const std::uint32_t i1 = sub.indices[t * 3 + 1];
+                    const std::uint32_t i2 = sub.indices[t * 3 + 2];
+                    const glm::vec3 e1 = positions[i1] - positions[i0];
+                    const glm::vec3 e2 = positions[i2] - positions[i0];
+                    const glm::vec3 n = glm::cross(e1, e2);
+                    acc[i0] += n;
+                    acc[i1] += n;
+                    acc[i2] += n;
+                }
+                for (std::size_t v = 0; v < acc.size(); ++v) {
+                    const float len2 = glm::dot(acc[v], acc[v]);
+                    if (len2 > 1e-12f) {
+                        normals[v] = acc[v] * (1.0f / std::sqrt(len2));
+                    }
+                }
+                std::fprintf(stderr,
+                             "unavoidable: glb: no NORMAL — smooth normals "
+                             "computed (%llu verts, %llu tris): %s\n",
+                             static_cast<unsigned long long>(vcount),
+                             static_cast<unsigned long long>(ntri),
+                             path.string().c_str());
+            }
+
+            // Interleaved-сборка: pos(3)+normal(3)+uv(2).
+            for (cgltf_size v = 0; v < vcount; ++v) {
+                const std::size_t vi = static_cast<std::size_t>(v);
+                sub.vertices.push_back(positions[vi].x);
+                sub.vertices.push_back(positions[vi].y);
+                sub.vertices.push_back(positions[vi].z);
+                sub.vertices.push_back(normals[vi].x);
+                sub.vertices.push_back(normals[vi].y);
+                sub.vertices.push_back(normals[vi].z);
+                sub.vertices.push_back(uvs[vi].x);
+                sub.vertices.push_back(uvs[vi].y);
             }
 
             // Материал: baseColorTexture (embedded PNG) или baseColorFactor.
