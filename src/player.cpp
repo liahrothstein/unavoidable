@@ -51,6 +51,11 @@ bool stand_overlap_cb(b3ShapeId shape, void* context) {
 }  // namespace
 
 bool Player::init(PhysicsWorld& world, const glm::vec3& spawn) {
+    // Этап 7.7: эффективные капы = номинал тюнинга (смертей ещё не было);
+    // set_vitals пересчитает их после дебаффов.
+    stamina_max_ = tune_.stamina_max;
+    regen_mul_ = 1.0f;
+
     b3BodyDef def = b3DefaultBodyDef();
     def.type = b3_dynamicBody;
     def.position.x = spawn.x;
@@ -161,10 +166,10 @@ void Player::fixed_update(const InputState& in, PhysicsWorld& world,
     // высаживает бак ДО НУЛЯ — на нуле латчится exhausted: красная фаза
     // с медленным регеном (5/с покой, 3/с ходьба). 4.2.2 (юзер: «красная
     // до примерно середины, потом опять жёлтая и можно бегать снова»):
-    // фаза гаснет на stamina_resume (50% шкалы) — не на полном баке.
-    // Частичная трата — обычные регены 15/8. Мигания у порога нет:
-    // exhausted-реген 5 < дрейн 20 — из середины спринт уводит вниз
-    // только к нолю, флаг снова латчится там, цикл честный.
+    // фаза гаснет на СЕРЕДИНЕ шкалы (в 7.7 — половина эффективного капа,
+    // см. ниже) — не на полном баке. Частичная трата — обычные регены
+    // 15/8. Мигания у порога нет: exhausted-реген 5 < дрейн 20 — из
+    // середины спринт уводит вниз только к нолю, флаг снова латчится там.
     const bool sprint_held = in.held[static_cast<std::size_t>(Action::Sprint)];
     const bool sprint_active = !exhausted_ && sprint_held && moving && !crouching_;
     if (sprint_active) {
@@ -176,6 +181,10 @@ void Player::fixed_update(const InputState& in, PhysicsWorld& world,
     } else {
         // Реген: покой/присед 15/с, ходьба 8/с; выдохшему — 5/с и 3/с:
         // «отдышаться» после нуля — долгий процесс до середины шкалы.
+        // Этап 7.7: эффективный кап стамины и реген × множители
+        // дебаффов смертей (set_vitals от App). Середина шкалы (гаснет
+        // выдох) — половина ЭФФЕКТИВНОГО капа: смысл 4.2.2 сохранён на
+        // любой урезанной шкале.
         const float regen = exhausted_
             ? ((!moving || crouching_)
                 ? tune_.stamina_regen_idle_exhausted
@@ -183,8 +192,8 @@ void Player::fixed_update(const InputState& in, PhysicsWorld& world,
             : ((!moving || crouching_)
                 ? tune_.stamina_regen_idle    // покой и присед-отдых
                 : tune_.stamina_regen_walk);  // шаг: лёгкое восстановление
-        stamina_ = std::min(stamina_ + regen * dt, tune_.stamina_max);
-        if (exhausted_ && stamina_ >= tune_.stamina_resume) {
+        stamina_ = std::min(stamina_ + regen * regen_mul_ * dt, stamina_max_);
+        if (exhausted_ && stamina_ >= stamina_max_ * 0.5f) {
             exhausted_ = false;   // дошёл до середины: бег снова честный
         }
     }
@@ -235,6 +244,16 @@ void Player::fixed_update(const InputState& in, PhysicsWorld& world,
         glm::clamp(speed_xz / tune_.walk_speed, 0.0f, 1.0f);
     bob_amount_ += (bob_target - bob_amount_) * (1.0f - std::exp(-dt / 0.18f));
     bob_phase_ += speed_xz * dt * (6.2831853f / tune_.bob_stride);
+}
+
+void Player::set_vitals(float stamina_max, float regen_mul) {
+    // Этап 7.7 (GDD §4.2): новый эффективный максимум и реген. Бак
+    // восстанавливаем до НОВОГО капа — смерть/сон = «проснулся»: без
+    // красной фазы и с полным (пусть и урезанным) баком.
+    stamina_max_ = stamina_max > 0.0f ? stamina_max : 0.0f;
+    regen_mul_ = regen_mul > 0.0f ? regen_mul : 0.0f;
+    stamina_ = stamina_max_;
+    exhausted_ = false;
 }
 
 float Player::current_height() const {

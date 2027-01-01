@@ -758,12 +758,20 @@ void SceneRender::draw_inventory_overlay(const Inventory& inv,
     gl::UseProgram(0);
 }
 
-void SceneRender::draw_hud(float hp01, float stamina01, bool exhausted,
+void SceneRender::draw_hud(float hp01, float hp_max01, float stamina01,
+                           float stamina_max01, bool exhausted,
                            std::size_t win_w, std::size_t win_h) {
     // Этап 4+6: две полоски в левом нижнем углу (HP — над стаминой).
     // Тот же unlit-квад, что и у оверлея инвентаря: без шрифтов (текст —
     // этап 9), цвет = семантика (красное HP, жёлтая стамина, красная
     // фаза «выдохся» — бак был в ноль, медленный реген).
+    // Этап 7.8 (GDD v2.0 §4.2): дебаффы смертей режут МАКСИМУМЫ. Обе
+    // шкалы рисуются в номинальном масштабе (ширина = базовый кап), но
+    // хвост [max01..1] — «недоступное» место — красится ПЕПЛОМ ПРОКЛЯТИЯ
+    // (холодный лиловый: тёплому фону/красному/жёлтому не родня — читается
+    // как «отрезано», а не «пусто»). Пустой фон остаётся только между
+    // текущим значением и эффективным капом. Дебаффов нет (max01 = 1) —
+    // хвост нулевой, вид неотличим от прежнего.
     if (win_w == 0 || win_h == 0) {
         return;
     }
@@ -773,6 +781,9 @@ void SceneRender::draw_hud(float hp01, float stamina01, bool exhausted,
     gl::Disable(GL_DEPTH_TEST);
 
     const glm::vec3 kBg(0.12f, 0.08f, 0.07f);
+    // «Недоступно из-за проклятия»: пепельный лиловый (подсветка — юзер
+    // просил именно ПОДСВЕТИТЬ недоступную часть, не затемнить).
+    const glm::vec3 kLocked(0.48f, 0.32f, 0.55f);
     const float x = 28.0f;
 
     // HP: широкая полоса, заполнение — от левого края, доля hp01.
@@ -782,6 +793,14 @@ void SceneRender::draw_hud(float hp01, float stamina01, bool exhausted,
     draw_ui_quad(proj, x, y_hp, kHpW, kHpH, kBg);
     draw_ui_quad(proj, x, y_hp, kHpW * glm::clamp(hp01, 0.0f, 1.0f), kHpH,
                  glm::vec3(0.55f, 0.13f, 0.10f));
+    {
+        // Хвост недоступного: [кап с дебаффом .. номинал].
+        const float lock_x = x + kHpW * glm::clamp(hp_max01, 0.0f, 1.0f);
+        const float lock_w = x + kHpW - lock_x;
+        if (lock_w > 0.5f) {
+            draw_ui_quad(proj, lock_x, y_hp, lock_w, kHpH, kLocked);
+        }
+    }
 
     // Стамина: под HP (ближе к краю), ýже.
     constexpr float kStW = 220.0f;
@@ -792,6 +811,13 @@ void SceneRender::draw_hud(float hp01, float stamina01, bool exhausted,
                                          : glm::vec3(0.85f, 0.70f, 0.28f);
     draw_ui_quad(proj, x, y_st, kStW * glm::clamp(stamina01, 0.0f, 1.0f), kStH,
                  st_color);
+    {
+        const float lock_x = x + kStW * glm::clamp(stamina_max01, 0.0f, 1.0f);
+        const float lock_w = x + kStW - lock_x;
+        if (lock_w > 0.5f) {
+            draw_ui_quad(proj, lock_x, y_st, lock_w, kStH, kLocked);
+        }
+    }
 
     gl::Enable(GL_DEPTH_TEST);
     gl::UseProgram(0);

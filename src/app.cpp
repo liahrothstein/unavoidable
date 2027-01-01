@@ -237,6 +237,20 @@ bool App::init() {
     if (inv_demo_) {
         fill_demo_inventory();   // этап 7.2: CI-набор для снимка иконок
     }
+    if (ci_deaths_ > 0) {
+        // Этап 7.8: N «смертей» до старта — CI-снимок баров с недоступным
+        // хвостом (контрольное состояние, как --inv-demo/--toast-demo;
+        // честной гибели не было — позицию и лут не трогаем).
+        for (int d = 0; d < ci_deaths_; ++d) {
+            debuffs_.on_death();
+        }
+        apply_debuffs();
+        player_hp_ = hp_max_eff();
+        std::printf("unavoidable: ci-deaths=%d: hp-кап %.0f, стамина-кап %.0f,"
+                    " реген х%.2f\n",
+                    ci_deaths_, hp_max_eff(), player_.stamina_max(),
+                    debuffs_.stamina_regen_mul());
+    }
     if (toast_demo_) {
         // Этап 7.4, --toast-demo: контрольные тосты для CI-снимка — как
         // --inv-demo для иконок. Прогрев 60 шагов = 1 с — тосты на плато
@@ -509,15 +523,34 @@ void App::update_enemies(float dt) {
 
 void App::respawn_player() {
     // Смерть: труп со всем лутом по GDD — пост-MVP; сейчас возврат на спавн
-    // с полным HP (инвентарь НЕ теряем — честно предупредили в devlog).
-    player_hp_ = kPlayerMaxHp;
+    // (инвентарь НЕ теряем — честно предупредили в devlog). Этап 7.8
+    // (GDD v2.0 §4.2): смерть больше НЕ бесплатный ресет — дебафф
+    // стакается (максимумы HP/стамины и реген режутся), просыпаемся
+    // уже ослабленным: HP = НОВЫЙ эффективный максимум, бак — тоже.
+    debuffs_.on_death();
+    apply_debuffs();
+    player_hp_ = hp_max_eff();   // «снижение максимального/текущего HP»
     b3Pos p;
     p.x = player_spawn_.x;
     p.y = player_spawn_.y;
     p.z = player_spawn_.z;
     b3Body_SetTransform(player_.body(), p, b3Quat_identity);
     b3Body_SetLinearVelocity(player_.body(), b3Vec3{0.0f, 0.0f, 0.0f});
-    std::printf("unavoidable: смерть — возврат на спавн (hp %.0f)\n", player_hp_);
+    std::printf("unavoidable: смерть #%d — возврат на спавн (hp %.0f/%.0f, "
+                "стамина-кап %.0f, реген х%.2f)\n",
+                debuffs_.deaths(), player_hp_, kPlayerMaxHp,
+                player_.stamina_max(), debuffs_.stamina_regen_mul());
+}
+
+void App::apply_debuffs() {
+    // Этап 7.8: пересчитать vitals по текущим дебаффам. HP зажимается
+    // сверху эффективным капом (дальше живой урон только вниз);
+    // стамина — set_vitals (бак = новый кап, выдох снят). Отдельно от
+    // respawn_player, чтобы --ci-deaths мог ставить состояние без
+    // телепорта/сброса позиции.
+    player_hp_ = std::min(player_hp_, hp_max_eff());
+    player_.set_vitals(player_.tuning().stamina_max * debuffs_.stamina_max_mul(),
+                       debuffs_.stamina_regen_mul());
 }
 
 void App::try_search_loot() {
@@ -609,8 +642,9 @@ void App::handle_inventory_input(const InputState& in) {
                 // Бинт лечит (этап 7.1: HP-бар героя уже есть — этап 6).
                 // Паёк: голод — этап 8+, еда «в стол» пока без эффекта.
                 if (used == ItemId::Bandage) {
-                    player_hp_ = std::min(kPlayerMaxHp, player_hp_ + kBandageHeal);
-                    std::printf("unavoidable: бинт: hp %.0f\n", player_hp_);
+                    player_hp_ = std::min(hp_max_eff(), player_hp_ + kBandageHeal);
+                    std::printf("unavoidable: бинт: hp %.0f (кап %.0f)\n",
+                                player_hp_, hp_max_eff());
                 }
                 break;
             case Inventory::UseResult::Equipped:
@@ -898,13 +932,20 @@ void App::render() {
 
     scene_.draw(model, zone_.get());
 
-    // HUD (этап 4+6): полоски HP и стамины поверх сцены.
+    // HUD (этап 4+6): полоски HP и стамины поверх сцены. Этап 7.8: шкалы —
+    // в НОМИНАЛЬНОМ масштабе: передаём и текущее (доля базы), и эффективный
+    // кап: рендер подсвечивает хвост [кап..1] «недоступного» места пеплом
+    // проклятия — смерти не просто режут бак, их ВИДНО на шкале (запрос
+    // юзера). Смертей нет → капы = номинал, хвоста нет, вид как раньше.
     {
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(window_, &w, &h);
         if (w > 0 && h > 0) {
+            const float st_nominal = player_.tuning().stamina_max;
             scene_.draw_hud(player_hp_ / kPlayerMaxHp,
-                            player_.stamina() / player_.tuning().stamina_max,
+                            hp_max_eff() / kPlayerMaxHp,
+                            player_.stamina() / st_nominal,
+                            player_.stamina_max() / st_nominal,
                             player_.exhausted(),
                             static_cast<std::size_t>(w),
                             static_cast<std::size_t>(h));
@@ -964,17 +1005,25 @@ void App::loop() {
         }
 
         // Сглаженный FPS в заголовке; hp/st — цифрой дублируют полоски
-        // («!» = красная фаза стамины — бак был в ноль).
+        // («!» = красная фаза стамины — бак был в ноль). Этап 7.8:
+        // «deaths N» — счётчик смертей (дебаффов), чтобы масштаб проклятия
+        // читался и цифрой, не только хвостами баров.
         stats_.frame++;
         const double inst_fps = frame_time > 0.0 ? 1.0 / frame_time : 0.0;
         stats_.fps = stats_.fps == 0.0 ? inst_fps : 0.95 * stats_.fps + 0.05 * inst_fps;
         if (stats_.frame % 60 == 0) {
-            char title[112];
+            char title[128];
+            char deaths_tag[16] = "";
+            if (debuffs_.deaths() > 0) {
+                std::snprintf(deaths_tag, sizeof(deaths_tag),
+                              " | deaths %d", debuffs_.deaths());
+            }
             std::snprintf(title, sizeof(title),
                           "unavoidable — stage 7+6 | %.1f fps | zoom %.2f | "
-                          "hp %.0f | st %.0f%s%s%s",
+                          "hp %.0f | st %.0f%s%s%s%s",
                           stats_.fps, scene_.camera().zoom_level(),
                           player_hp_, player_.stamina(),
+                          deaths_tag,
                           player_.exhausted() ? "!" : "",
                           player_.crouching() ? " | crouch" : "",
                           player_.grounded() ? " | ground" : "");
@@ -1010,6 +1059,13 @@ int App::run(int argc, char** argv) {
             toast_demo_ = true;   // этап 7.4: контрольные тосты подбора
         } else if (std::strncmp(argv[i], "--ci-lmb", 8) == 0) {
             ci_lmb_ = true;
+        } else if (std::strncmp(argv[i], "--ci-deaths=", 12) == 0) {
+            // Этап 7.8: N «смертей» с первого кадра — CI-снимок баров с
+            // подсвеченным недоступным хвостом (см. check_debuff_bars.py).
+            ci_deaths_ = std::atoi(argv[i] + 12);
+            if (ci_deaths_ < 0) {
+                ci_deaths_ = 0;
+            }
         } else if (std::strncmp(argv[i], "--no-hide", 9) == 0) {
             no_hide_ = true;
         } else if (std::strncmp(argv[i], "--kill-dummies", 14) == 0) {

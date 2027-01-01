@@ -110,6 +110,7 @@ add_library(unavoidable_core STATIC
     src/app.cpp
     src/camera.cpp
     src/combat.cpp            # этап 5: боёвка (модули юзера вернулись в сборку
+    src/debuffs.cpp           # этап 7.8: дебаффы смертей (GDD v2.0 §4.2)
     src/debug_render.cpp      # при склейке веток 4–6 с песочницей этапа 7)
     src/enemy.cpp             # этап 6: враги
     src/glb_mesh.cpp
@@ -269,6 +270,20 @@ if(MSVC)
 endif()
 add_test(NAME toast_test COMMAND toast_test)
 
+# ── Stage-7.8 debuff test: дебаффы смертей + эффективные капы vitals ──
+# PlayerDebuffs: линейный стак (−15% HP-капа, −10% стамины, −15% регена
+# за смерть) с полами (25%/40%/40%), clear() как пайплайн сна/NPC (GDD
+# §4.3). Интеграция: Player::set_vitals — урезанный бак жжётся спринтом
+# до нуля, реген × множитель, выдох гаснет на половине ЭФФЕКТИВНОГО
+# капа, бак капится эффективным капом. Физический мир — как в
+# player_move_test; чистая логика множителей — как toast_test.
+add_executable(debuff_test tests/debuff_test.cpp)
+target_link_libraries(debuff_test PRIVATE unavoidable::core)
+if(MSVC)
+    target_compile_options(debuff_test PRIVATE /utf-8)
+endif()
+add_test(NAME debuff_test COMMAND debuff_test)
+
 # ── Stage-7.7 aim-pick test: full-body hover + computed normals (headless) ──
 # Covers the user's feedback: "aim at the part of the skeleton ABOVE the
 # legs — the character doesn't look at it and can't hit it": body pick
@@ -306,7 +321,8 @@ if(MSVC)
     foreach(_unav_target
             unavoidable_core unavoidable physics_smoke player_move_test
             glb_audit_test glb_loader_test zone_test loot_test
-            combat_test enemy_test hover_test toast_test aim_pick_test)
+            combat_test enemy_test hover_test toast_test aim_pick_test
+            debuff_test)
         target_compile_definitions(${_unav_target} PRIVATE
             _CRT_SECURE_NO_WARNINGS
             NOMINMAX
